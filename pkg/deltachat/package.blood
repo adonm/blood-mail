@@ -1,0 +1,17 @@
+/// `deltachat`: pure-Blood Delta Chat / Chatmail client combining `openpgp` E2EE,
+/// PGP/MIME with Memory Hole protected headers, SecureJoin 1:1 pairing, IMAP IDLE,
+/// SMTPS, Chatmail `/new` onboarding, and `bsqlite` WAL persistence + legacy `dc.db` migration.
+Package {
+    name: "deltachat"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "mime", caps: [] }
+        Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "imap", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "smtp", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "openpgp", source: .Git { url: "https://github.com/adonm/blood-openpgp.git", tag: "v0.1.0" }, caps: [.Random] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

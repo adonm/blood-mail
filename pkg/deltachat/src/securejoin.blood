@@ -1,0 +1,121 @@
+/// Delta Chat SecureJoin 1:1 Verified Contact QR generation and handshake state machine.
+namespace deltachat
+
+/// Action produced by handling an inbound `Secure-Join` header.
+pub enum SecureJoinAction {
+    /// Received `vc-request` with valid `invitenumber`; reply with `vc-auth-required`.
+    SendAuthRequired { to_addr: str, reply_to_mid: str },
+    /// Received valid encrypted+signed `vc-request-with-auth`; mark verified and send `vc-contact-confirm`.
+    ConfirmVerified { contact_addr: str, contact_name: str, peer_pub: openpgp.PgpPublicKey, reply_to_mid: str },
+    /// Not a valid or actionable SecureJoin step for our inviter state.
+    Ignore { reason: str },
+}
+
+priv fn pct_encode_query(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    let hex_chars = "0123456789ABCDEF"
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars.byte(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Generates a random URL-safe SecureJoin token (16 bytes -> 22 base64url chars, matching Delta Chat).
+pub fn generate_securejoin_token() -> str needs { std.sys.Random } {
+    let fb: Vec<u8> = [0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x30u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8]
+    let rnd = (try std.sys.Random.bytes(16u64)).ok() ?? fb
+    std.enc.base64_str(rnd.view_of(), .UrlNoPad)
+}
+
+/// Parameters for constructing a Delta Chat SecureJoin 1:1 QR invite link.
+@derive(std.Eq, std.Show)
+pub struct SecureJoinQrParams {
+    pub fpr_hex: str,
+    pub invitenumber: str,
+    pub auth: str,
+    pub addr: str,
+    pub display_name: str = "",
+}
+
+/// Inbound headers and crypto state for evaluating a SecureJoin inviter step.
+pub struct SecureJoinInbound {
+    pub step_raw: str,
+    pub our_fpr_hex: str,
+    pub from_addr: str,
+    pub from_name: str,
+    pub msg_id: str,
+    pub invitenumber_hdr: Option<str>,
+    pub auth_hdr: Option<str>,
+    pub fpr_hdr: Option<str>,
+    pub encrypted_and_verified: bool,
+    pub peer_pub_opt: Option<openpgp.PgpPublicKey>,
+}
+
+/// Builds the canonical Delta Chat SecureJoin 1:1 invite URL (`https://i.delta.chat/#<FPR>&i=...&s=...&a=...&n=...`).
+pub fn build_securejoin_qr(p: SecureJoinQrParams) -> str {
+    let fpr = std.text.upper(p.fpr_hex.trim())
+    let base = "https://i.delta.chat/#${fpr}&i=${pct_encode_query(p.invitenumber)}&s=${pct_encode_query(p.auth)}&a=${pct_encode_query(p.addr)}"
+    if !p.display_name.trim().is_empty() {
+        return "${base}&n=${pct_encode_query(p.display_name.trim())}"
+    }
+    base
+}
+
+/// Evaluates an inbound SecureJoin step (inviter side) from parsed outer + inner headers and crypto verification status.
+pub fn evaluate_securejoin_inviter(
+    inbound: SecureJoinInbound,
+    has_invite: (str) -> bool,
+    has_auth: (str) -> bool,
+) -> SecureJoinAction {
+    let step = std.text.lower(inbound.step_raw.trim())
+    if step == "vc-request" {
+        let .Some(inv) = inbound.invitenumber_hdr else {
+            return .Ignore { reason: "vc-request missing Secure-Join-Invitenumber" }
+        }
+        if !has_invite(inv.trim()) {
+            return .Ignore { reason: "vc-request unknown invitenumber" }
+        }
+        return .SendAuthRequired {
+            to_addr: std.text.lower(inbound.from_addr.trim()),
+            reply_to_mid: inbound.msg_id.clone(),
+        }
+    }
+    if step == "vc-request-with-auth" {
+        if !inbound.encrypted_and_verified {
+            return .Ignore { reason: "vc-request-with-auth not encrypted+signed" }
+        }
+        let .Some(auth) = inbound.auth_hdr else {
+            return .Ignore { reason: "vc-request-with-auth missing Secure-Join-Auth" }
+        }
+        if !has_auth(auth.trim()) {
+            return .Ignore { reason: "vc-request-with-auth invalid auth token" }
+        }
+        let .Some(fpr) = inbound.fpr_hdr else {
+            return .Ignore { reason: "vc-request-with-auth missing Secure-Join-Fingerprint" }
+        }
+        if std.text.upper(fpr.trim()) != std.text.upper(inbound.our_fpr_hex.trim()) {
+            return .Ignore { reason: "vc-request-with-auth fingerprint mismatch" }
+        }
+        let .Some(peer_pub) = inbound.peer_pub_opt else {
+            return .Ignore { reason: "vc-request-with-auth missing peer Autocrypt key" }
+        }
+        return .ConfirmVerified {
+            contact_addr: std.text.lower(inbound.from_addr.trim()),
+            contact_name: inbound.from_name.trim(),
+            peer_pub: peer_pub.clone(),
+            reply_to_mid: inbound.msg_id.clone(),
+        }
+    }
+    .Ignore { reason: "unhandled Secure-Join step ${step}" }
+}

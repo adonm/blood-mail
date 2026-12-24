@@ -1,0 +1,758 @@
+/// High-level pure-Blood Delta Chat / Chatmail client combining `bsqlite` storage,
+/// OpenPGP v4 Ed25519+Cv25519 E2EE, PGP/MIME, SecureJoin 1:1 pairing, IMAP IDLE, and SMTP TLS.
+namespace deltachat
+
+/// High-level error returned by `Client` operations.
+@derive(std.Eq, std.Show)
+pub struct ClientError {
+    pub msg: str,
+}
+
+/// High-level event emitted by `Client.poll_next_event`.
+@derive(std.Eq, std.Show)
+pub enum ClientEvent {
+    IncomingMessage {
+        contact_id: i64,
+        contact_addr: str,
+        contact_name: str,
+        text: str,
+        is_voice: bool,
+        voice_path: Option<str>,
+    },
+    ContactVerified {
+        contact_id: i64,
+        contact_addr: str,
+        contact_name: str,
+    },
+}
+
+/// Pure-Blood Delta Chat / Chatmail client (zero FFI, zero subprocesses).
+pub linear struct Client {
+    pub data_dir: str,
+    pub blobs_dir: str,
+    priv store: DcStore,
+    priv account: AccountRecord,
+    priv secret_key: openpgp.PgpSecretKey,
+    priv imap: Option<imap.Client>,
+    priv pending_events: Vec<ClientEvent>,
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+priv fn now_unix_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn email_domain(addr: str) -> str {
+    match (try std.text.split_once(addr, "@")) {
+        .Ok(p) => p.after,
+        .Err(_) => "nine.testrun.org",
+    }
+}
+
+priv fn best_contact_name(c: ContactRecord) -> str {
+    if !c.display_name.trim().is_empty() { return c.display_name.trim() }
+    if !c.authname.trim().is_empty() { return c.authname.trim() }
+    c.addr.clone()
+}
+
+/// Opens a pure-Blood Delta Chat client backed by `data_dir/blood_dc.db`.
+/// If no native account exists yet:
+/// 1. Migrates an existing legacy `deltachat-rpc-server` `dc.db` under `data_dir` (if found),
+/// 2. Otherwise provisions a fresh Chatmail account on `relay` and generates a new Ed25519+Cv25519 keypair.
+pub fn Client.open(
+    data_dir: str,
+    relay: str = "nine.testrun.org",
+    display_name: str = "Lark",
+    is_bot: bool = true,
+) -> Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { ClientError } {
+    if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(e) {
+        fail ClientError { msg: "mkdir ${data_dir} failed: ${e.kind.message()}" }
+    }
+    let blobs_dir = std.path.join(data_dir, "blobs")
+    if (try std.sys.Fs.make_dir_all(blobs_dir)) is .Err(_) { () }
+
+    let db_path = std.path.join(data_dir, "blood_dc.db")
+    let store = match (try DcStore.open(db_path)) {
+        .Ok(s) => move s,
+        .Err(e) => fail ClientError { msg: "open blood_dc.db failed: ${e.msg}" },
+    }
+
+    let acc_opt = match (try store.get_account()) {
+        .Ok(a) => a,
+        .Err(e) => {
+            DcStore.close(move store)
+            fail ClientError { msg: "load account failed: ${e.msg}" }
+        }
+    }
+
+    let account = match acc_opt {
+        .Some(a) => a,
+        .None => {
+            let migrated = false
+            if find_legacy_dc_db(data_dir) is .Some(legacy_path) {
+                match (try store.migrate_from_legacy_dc_db(legacy_path)) {
+                    .Ok(ok) => { migrated = ok }
+                    .Err(_) => { migrated = false }
+                }
+            }
+            if migrated {
+                match (try store.get_account()) {
+                    .Ok(.Some(a)) => a,
+                    _ => {
+                        DcStore.close(move store)
+                        fail ClientError { msg: "migrated account could not be reloaded" }
+                    }
+                }
+            } else {
+                let creds = match (try chatmail_provision(relay)) {
+                    .Ok(c) => c,
+                    .Err(e) => {
+                        DcStore.close(move store)
+                        fail ClientError { msg: "Chatmail provision (${relay}) failed: ${e.msg}" }
+                    }
+                }
+                let created_s = now_unix_s().to_u32()
+                let sk_gen = match (try openpgp.pgp_generate_keypair(creds.email, created_s)) {
+                    .Ok(k) => k,
+                    .Err(e) => {
+                        DcStore.close(move store)
+                        fail ClientError { msg: "OpenPGP keygen failed: ${e.msg}" }
+                    }
+                }
+                let new_acc = AccountRecord {
+                    addr: creds.email.clone(),
+                    imap_host: creds.imap_host,
+                    imap_port: creds.imap_port,
+                    imap_user: creds.email.clone(),
+                    imap_pass: creds.password.clone(),
+                    smtp_host: creds.smtp_host,
+                    smtp_port: creds.smtp_port,
+                    smtp_user: creds.email.clone(),
+                    smtp_pass: creds.password,
+                    display_name: display_name.clone(),
+                    is_bot,
+                    priv_key: sk_gen.raw_secret_bytes,
+                    pub_key: sk_gen.raw_public_bytes,
+                    fingerprint: openpgp.pgp_fingerprint_hex(sk_gen.primary_fpr),
+                    last_uid: 0u64,
+                    uidvalidity: 0u64,
+                }
+                if (try store.save_account(new_acc)) is .Err(e) {
+                    DcStore.close(move store)
+                    fail ClientError { msg: "save provisioned account failed: ${e.msg}" }
+                }
+                match (try store.get_account()) {
+                    .Ok(.Some(a)) => a,
+                    _ => {
+                        DcStore.close(move store)
+                        fail ClientError { msg: "reloading provisioned account failed" }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure at least one active SecureJoin invite token pair exists.
+    let has_tok = match (try store.get_latest_invite_tokens()) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    if !has_tok {
+        let inv = generate_securejoin_token()
+        let auth = generate_securejoin_token()
+        if (try store.save_invite_tokens(inv, auth, now_unix_s())) is .Err(_) { () }
+    }
+
+    let secret_key = match (try openpgp.pgp_parse_secret_key(account.priv_key.view_of())) {
+        .Ok(k) => k,
+        .Err(e) => {
+            DcStore.close(move store)
+            fail ClientError { msg: "parse account OpenPGP secret key failed: ${e.msg}" }
+        }
+    }
+
+    Client {
+        data_dir: data_dir.clone(),
+        blobs_dir,
+        store: move store,
+        account,
+        secret_key,
+        imap: .None,
+        pending_events: [],
+    }
+}
+
+/// Closes any open IMAP connection and the underlying `bsqlite` store cleanly.
+pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Client { store, imap: imap_opt, .. } = move client
+    if move imap_opt is .Some(im) {
+        imap.Client.close(move im)
+    }
+    DcStore.close(move store)
+}
+
+/// Returns the bot's Chatmail email address.
+pub fn Client.address(client: Client) -> str {
+    client.account.addr.clone()
+}
+
+/// Returns the bot's uppercase 40-char OpenPGP v4 primary fingerprint.
+pub fn Client.fingerprint(client: Client) -> str {
+    client.account.fingerprint.clone()
+}
+
+/// Returns the scannable SecureJoin 1:1 pairing QR URL (`https://i.delta.chat/#...`).
+pub fn Client.pairing_qr(mut client: Client) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let pair = match (try client.store.get_latest_invite_tokens()) {
+        .Ok(.Some(p)) => p,
+        _ => {
+            let inv = generate_securejoin_token()
+            let auth = generate_securejoin_token()
+            if (try client.store.save_invite_tokens(inv, auth, now_unix_s())) is .Err(e) {
+                fail ClientError { msg: "save invite tokens failed: ${e.msg}" }
+            }
+            InviteTokenPair { invitenumber: inv, auth }
+        }
+    }
+    build_securejoin_qr(SecureJoinQrParams {
+        fpr_hex: client.account.fingerprint.clone(),
+        invitenumber: pair.invitenumber,
+        auth: pair.auth,
+        addr: client.account.addr.clone(),
+        display_name: client.account.display_name.clone(),
+    })
+}
+
+/// Lists all verified human contacts paired with this account.
+pub fn Client.list_verified_contacts(mut client: Client) -> Vec<ContactRecord> needs { std.sys.Fs } fails { ClientError } {
+    match (try client.store.list_verified_contacts(client.account.addr)) {
+        .Ok(v) => v,
+        .Err(e) => fail ClientError { msg: "list_verified_contacts failed: ${e.msg}" },
+    }
+}
+
+/// Looks up one contact by ID.
+pub fn Client.get_contact(mut client: Client, id: i64) -> Option<ContactRecord> needs { std.sys.Fs } fails { ClientError } {
+    match (try client.store.get_contact_by_id(id)) {
+        .Ok(c) => c,
+        .Err(e) => fail ClientError { msg: "get_contact failed: ${e.msg}" },
+    }
+}
+
+/// Unpairs (deletes) a contact by ID and returns their email address if found.
+pub fn Client.unpair_contact(mut client: Client, id: i64) -> Option<str> needs { std.sys.Fs } fails { ClientError } {
+    match (try client.store.delete_contact(id)) {
+        .Ok(addr_opt) => addr_opt,
+        .Err(e) => fail ClientError { msg: "unpair_contact failed: ${e.msg}" },
+    }
+}
+
+/// Sends an encrypted+signed PGP/MIME text message to a contact by ID.
+pub fn Client.send_text(
+    mut client: Client,
+    contact_id: i64,
+    text: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { ClientError } {
+    let .Some(c) = client.get_contact(contact_id)? else {
+        fail ClientError { msg: "unknown contact id ${contact_id}" }
+    }
+    client.send_encrypted_to_contact(c, text, [])?
+}
+
+/// Sends an encrypted+signed PGP/MIME text message directly to `addr` (must have a known key, or self).
+pub fn Client.send_text_to_addr(
+    mut client: Client,
+    to_addr: str,
+    text: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { ClientError } {
+    let norm = std.text.lower(to_addr.trim())
+    let recip_pub = if norm == std.text.lower(client.account.addr) {
+        client.secret_key.public_key()
+    } else {
+        let c_opt = (try client.store.get_contact_by_addr(norm)).ok() ?? .None
+        let .Some(c) = c_opt else { fail ClientError { msg: "unknown peer ${norm}" } }
+        match (try openpgp.pgp_parse_public_key(c.pub_key.view_of())) {
+            .Ok(pk) => pk,
+            .Err(e) => fail ClientError { msg: "invalid peer key for ${norm}: ${e.msg}" },
+        }
+    }
+    client.send_encrypted_raw(norm, recip_pub, text, [])?
+}
+
+priv fn Client.send_encrypted_to_contact(
+    client: Client,
+    c: ContactRecord,
+    text: str,
+    extra_headers: [(str, str)],
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { ClientError } {
+    let recip_pub = match (try openpgp.pgp_parse_public_key(c.pub_key.view_of())) {
+        .Ok(pk) => pk,
+        .Err(e) => fail ClientError { msg: "invalid OpenPGP key for ${c.addr}: ${e.msg}" },
+    }
+    client.send_encrypted_raw(c.addr, recip_pub, text, extra_headers)?
+}
+
+priv fn Client.send_encrypted_raw(
+    client: Client,
+    to_addr: str,
+    recip_pub: openpgp.PgpPublicKey,
+    text: str,
+    extra_headers: [(str, str)],
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { ClientError } {
+    let unix_s = now_unix_s()
+    let domain = email_domain(client.account.addr)
+    let mid = new_message_id(domain)
+    let date_hdr = mime.format_rfc2822_date(unix_s)
+    let raw_mail = match (try build_encrypted_mime(
+        client.secret_key,
+        recip_pub,
+        mime.Envelope {
+            from_name: client.account.display_name.clone(),
+            from_addr: client.account.addr.clone(),
+            to_addr: to_addr.clone(),
+            subject: "Chat",
+            msg_id: mid,
+            date_hdr,
+        },
+        unix_s.to_u32(),
+        extra_headers,
+        text,
+    )) {
+        .Ok(m) => m,
+        .Err(e) => fail ClientError { msg: "build encrypted PGP/MIME failed: ${e.msg}" },
+    }
+    if (try smtp.send_mail(
+        smtp.Delivery {
+            host: client.account.smtp_host.clone(),
+            port: client.account.smtp_port,
+            user: client.account.smtp_user.clone(),
+            password: client.account.smtp_pass.clone(),
+            mail_from: client.account.addr.clone(),
+            rcpt_to: to_addr.clone(),
+        },
+        raw_mail.view_of(),
+    )) is .Err(e) {
+        fail ClientError { msg: "SMTP send failed: ${e.msg}" }
+    }
+}
+
+priv fn Client.send_cleartext_raw(
+    client: Client,
+    to_addr: str,
+    subject: str,
+    text: str,
+    extra_headers: [(str, str)],
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { ClientError } {
+    let unix_s = now_unix_s()
+    let domain = email_domain(client.account.addr)
+    let mid = new_message_id(domain)
+    let date_hdr = mime.format_rfc2822_date(unix_s)
+    let raw_mail = mime.build_cleartext(
+        mime.Envelope {
+            from_name: client.account.display_name.clone(),
+            from_addr: client.account.addr.clone(),
+            to_addr: to_addr.clone(),
+            subject: subject.clone(),
+            msg_id: mid,
+            date_hdr,
+        },
+        client.secret_key.raw_public_bytes.view_of(),
+        extra_headers,
+        text,
+    )
+    if (try smtp.send_mail(
+        smtp.Delivery {
+            host: client.account.smtp_host.clone(),
+            port: client.account.smtp_port,
+            user: client.account.smtp_user.clone(),
+            password: client.account.smtp_pass.clone(),
+            mail_from: client.account.addr.clone(),
+            rcpt_to: to_addr.clone(),
+        },
+        raw_mail.view_of(),
+    )) is .Err(e) {
+        fail ClientError { msg: "SMTP send cleartext failed: ${e.msg}" }
+    }
+}
+
+priv fn Client.ensure_imap(mut client: Client)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { ClientError } {
+    if client.imap.is_some() { return }
+    let im = match (try imap.Client.connect_and_login(
+        client.account.imap_host,
+        client.account.imap_port,
+        client.account.imap_user,
+        client.account.imap_pass,
+    )) {
+        .Ok(c) => move c,
+        .Err(e) => fail ClientError { msg: "IMAP connect/login failed: ${e.msg}" },
+    }
+    let mb = match (try im.select("INBOX")) {
+        .Ok(m) => m,
+        .Err(e) => {
+            imap.Client.close(move im)
+            fail ClientError { msg: "IMAP SELECT INBOX failed: ${e.msg}" }
+        }
+    }
+    if mb.uidvalidity != 0u64 && mb.uidvalidity != client.account.uidvalidity {
+        client.account.uidvalidity = mb.uidvalidity
+        client.account.last_uid = 0u64
+        if (try client.store.update_imap_watermark(0u64, mb.uidvalidity)) is .Err(_) { () }
+    }
+    let prev = std.mem.replace(mut client.imap, .Some(move im))
+    if move prev is .Some(old) {
+        imap.Client.close(move old)
+    }
+}
+
+priv fn Client.drop_imap(mut client: Client) needs { std.sys.Net, std.sys.Poll } {
+    let prev = std.mem.replace(mut client.imap, .None)
+    if move prev is .Some(old) {
+        imap.Client.close(move old)
+    }
+}
+
+priv fn save_voice_blob(blobs_dir: str, att: mime.Attachment) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let rnd_fb: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let rnd = (try std.sys.Random.bytes(8u64)).ok() ?? rnd_fb
+    let ext = if att.filename.ends_with(".ogg") || att.content_type.contains("ogg") {
+        ".ogg"
+    } else if att.filename.ends_with(".wav") || att.content_type.contains("wav") {
+        ".wav"
+    } else if att.filename.ends_with(".mp3") || att.content_type.contains("mpeg") {
+        ".mp3"
+    } else {
+        ".aac"
+    }
+    let fname = "voice_${std.enc.hex_str(rnd.view_of())}${ext}"
+    let path = std.path.join(blobs_dir, fname)
+    match (try std.sys.Fs.write(path, att.data)) {
+        .Ok(_) => .Some(path),
+        .Err(_) => .None,
+    }
+}
+
+/// Processes one raw RFC 5322 email fetched from IMAP: decrypts PGP/MIME, runs SecureJoin,
+/// updates peer Autocrypt keys, saves voice attachments, and pushes any `ClientEvent`s.
+pub fn Client.process_raw_email(
+    mut client: Client,
+    raw_email: [u8],
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    let outer = mime.parse(raw_email)
+    let mid = mime.get_header(outer.headers.view_of(), "Message-ID") ?? ""
+    if !mid.is_empty() && !client.store.mark_mid_if_new(mid, now_unix_ms()) {
+        return
+    }
+
+    let from_raw = mime.get_header(outer.headers.view_of(), "From") ?? ""
+    let from_addr = mime.extract_email(from_raw)
+    if from_addr.is_empty() { return }
+    let from_name = mime.extract_display_name(from_raw)
+
+    // Extract Autocrypt key from outer header if present.
+    let ac_pub_opt: Option<openpgp.PgpPublicKey> = .None
+    if mime.get_header(outer.headers.view_of(), "Autocrypt") is .Some(ac_val) {
+        if mime.parse_autocrypt(ac_val) is .Some(ac) && ac.addr == from_addr {
+            if (try openpgp.pgp_parse_public_key(ac.keydata.view_of())) is .Ok(pk) {
+                ac_pub_opt = .Some(pk)
+            }
+        }
+    }
+
+    // Look up existing stored contact + key (or self if self-test).
+    let stored_contact = (try client.store.get_contact_by_addr(from_addr)).ok() ?? .None
+    let sender_pub_opt: Option<openpgp.PgpPublicKey> = if from_addr == std.text.lower(client.account.addr) {
+        .Some(client.secret_key.public_key())
+    } else if stored_contact is .Some(sc) && !sc.pub_key.is_empty() {
+        (try openpgp.pgp_parse_public_key(sc.pub_key.view_of())).ok()
+    } else {
+        .None
+    }
+    let verify_key_opt: Option<openpgp.PgpPublicKey> = match sender_pub_opt {
+        .Some(k) => .Some(k.clone()),
+        .None => ac_pub_opt.clone(),
+    }
+
+    // Decrypt PGP/MIME payload if encrypted.
+    let encrypted_and_verified = false
+    let inner_opt: Option<mime.Message> = .None
+    if outer.pgp_encrypted_armor is .Some(armor) {
+        if (try openpgp.pgp_armor_decode(armor)) is .Ok(pgp_bin) {
+            if (try openpgp.pgp_decrypt_and_verify(client.secret_key, pgp_bin.view_of(), verify_key_opt)) is .Ok(dec) {
+                let inner = mime.parse(dec.plaintext.view_of())
+                // Also inspect inner Autocrypt header (Chatmail/Delta Chat often carries Autocrypt inside).
+                if ac_pub_opt.is_none() {
+                    if mime.get_header(inner.headers.view_of(), "Autocrypt") is .Some(iac_val) {
+                        if mime.parse_autocrypt(iac_val) is .Some(iac) && iac.addr == from_addr {
+                            if (try openpgp.pgp_parse_public_key(iac.keydata.view_of())) is .Ok(pk) {
+                                ac_pub_opt = .Some(pk)
+                            }
+                        }
+                    }
+                }
+                // Re-verify if we just learned the sender's key from the inner Autocrypt header.
+                let sig_ok = dec.verified
+                if !sig_ok && ac_pub_opt.is_some() {
+                    if (try openpgp.pgp_decrypt_and_verify(client.secret_key, pgp_bin.view_of(), ac_pub_opt)) is .Ok(dec2) {
+                        sig_ok = dec2.verified
+                    }
+                }
+                encrypted_and_verified = dec.encrypted && sig_ok
+                inner_opt = .Some(inner)
+            }
+        }
+    }
+
+    // Choose effective headers/body (prefer protected inner headers when decrypted).
+    let eff_headers = match inner_opt {
+        .Some(ref_in) => ref_in.headers,
+        .None => outer.headers,
+    }
+    if from_name.is_empty() {
+        if mime.get_header(eff_headers.view_of(), "From") is .Some(ifrom) {
+            from_name = mime.extract_display_name(ifrom)
+        }
+    }
+
+    // Check for SecureJoin handshake step.
+    let sj_step_opt: Option<str> = match mime.get_header(eff_headers.view_of(), "Secure-Join") {
+        .Some(s) => .Some(s),
+        .None => mime.get_header(outer.headers.view_of(), "Secure-Join"),
+    }
+    if sj_step_opt is .Some(sj_step) {
+        let inv_hdr: Option<str> = match mime.get_header(eff_headers.view_of(), "Secure-Join-Invitenumber") {
+            .Some(v) => .Some(v),
+            .None => mime.get_header(outer.headers.view_of(), "Secure-Join-Invitenumber"),
+        }
+        let auth_hdr: Option<str> = match mime.get_header(eff_headers.view_of(), "Secure-Join-Auth") {
+            .Some(v) => .Some(v),
+            .None => mime.get_header(outer.headers.view_of(), "Secure-Join-Auth"),
+        }
+        let fpr_hdr: Option<str> = match mime.get_header(eff_headers.view_of(), "Secure-Join-Fingerprint") {
+            .Some(v) => .Some(v),
+            .None => mime.get_header(outer.headers.view_of(), "Secure-Join-Fingerprint"),
+        }
+        let eff_peer_pub: Option<openpgp.PgpPublicKey> = match ac_pub_opt {
+            .Some(k) => .Some(k.clone()),
+            .None => sender_pub_opt.clone(),
+        }
+        let our_fpr = client.account.fingerprint.clone()
+        let inv_ok = match inv_hdr {
+            .Some(v) => client.store.has_invitenumber(v.trim()),
+            .None => false,
+        }
+        let auth_ok = match auth_hdr {
+            .Some(v) => client.store.has_auth_token(v.trim()),
+            .None => false,
+        }
+        let action = evaluate_securejoin_inviter(
+            SecureJoinInbound {
+                step_raw: sj_step,
+                our_fpr_hex: our_fpr,
+                from_addr: from_addr.clone(),
+                from_name: from_name.clone(),
+                msg_id: mid.clone(),
+                invitenumber_hdr: inv_hdr,
+                auth_hdr,
+                fpr_hdr,
+                encrypted_and_verified,
+                peer_pub_opt: eff_peer_pub.clone(),
+            },
+            { _ => inv_ok },
+            { _ => auth_ok },
+        )
+        match action {
+            .SendAuthRequired { to_addr, reply_to_mid } => {
+                // Save peer's Autocrypt key if sent in vc-request so subsequent steps know it.
+                if eff_peer_pub is .Some(pk) {
+                    if (try client.store.upsert_contact(ContactUpsert {
+                        addr: to_addr.clone(),
+                        display_name: from_name.clone(),
+                        authname: from_name.clone(),
+                        fingerprint: openpgp.pgp_fingerprint_hex(pk.primary_fpr),
+                        pub_key: pk.raw_bytes.clone(),
+                        verified: false,
+                        is_bot: false,
+                        now_s: now_unix_s(),
+                    })) is .Err(_) { () }
+                }
+                let hdrs: Vec<(str, str)> = [
+                    ("Secure-Join", "vc-auth-required"),
+                    ("In-Reply-To", reply_to_mid),
+                ]
+                if eff_peer_pub is .Some(pk) {
+                    if (try client.send_encrypted_raw(to_addr, pk, "Secure-Join: vc-auth-required", hdrs.view_of())) is .Err(_) { () }
+                } else {
+                    if (try client.send_cleartext_raw(to_addr, "Secure-Join: vc-auth-required", "Secure-Join: vc-auth-required", hdrs.view_of())) is .Err(_) { () }
+                }
+            }
+            .ConfirmVerified { contact_addr, contact_name, peer_pub, reply_to_mid } => {
+                let peer_fpr = openpgp.pgp_fingerprint_hex(peer_pub.primary_fpr)
+                if (try client.store.upsert_contact(ContactUpsert {
+                    addr: contact_addr.clone(),
+                    display_name: contact_name.clone(),
+                    authname: contact_name.clone(),
+                    fingerprint: peer_fpr,
+                    pub_key: peer_pub.raw_bytes.clone(),
+                    verified: true,
+                    is_bot: false,
+                    now_s: now_unix_s(),
+                })) is .Ok(saved) {
+                    let hdrs: Vec<(str, str)> = [
+                        ("Secure-Join", "vc-contact-confirm"),
+                        ("In-Reply-To", reply_to_mid),
+                    ]
+                    if (try client.send_encrypted_raw(contact_addr, peer_pub, "Secure-Join: vc-contact-confirm", hdrs.view_of())) is .Err(_) { () }
+                    client.pending_events.push(ClientEvent.ContactVerified {
+                        contact_id: saved.id,
+                        contact_addr: saved.addr.clone(),
+                        contact_name: best_contact_name(saved),
+                    })
+                }
+            }
+            .Ignore { .. } => ()
+        }
+        return
+    }
+
+    // Normal chat message: require verified E2EE + verified human contact.
+    if !encrypted_and_verified { return }
+    let .Some(inner) = inner_opt else { return }
+    let .Some(contact) = stored_contact else { return }
+    if !contact.verified || contact.blocked || contact.is_bot { return }
+    if from_addr == std.text.lower(client.account.addr) { return }
+
+    // Update contact display name / key if refreshed cleanly.
+    if !from_name.is_empty() && contact.authname.is_empty() {
+        if (try client.store.upsert_contact(ContactUpsert {
+            addr: contact.addr.clone(),
+            display_name: contact.display_name.clone(),
+            authname: from_name.clone(),
+            fingerprint: contact.fingerprint.clone(),
+            pub_key: contact.pub_key.clone(),
+            verified: true,
+            is_bot: false,
+            now_s: now_unix_s(),
+        })) is .Err(_) { () }
+    }
+
+    // Check for voice note attachment first, otherwise plain text body.
+    let voice_path: Option<str> = .None
+    for att in inner.attachments {
+        if att.is_voice && voice_path.is_none() {
+            voice_path = save_voice_blob(client.blobs_dir, att)
+        }
+    }
+    let is_voice = voice_path.is_some()
+    let text = inner.text_body.trim()
+    if !is_voice && text.is_empty() { return }
+
+    client.pending_events.push(ClientEvent.IncomingMessage {
+        contact_id: contact.id,
+        contact_addr: contact.addr.clone(),
+        contact_name: best_contact_name(contact),
+        text,
+        is_voice,
+        voice_path,
+    })
+}
+
+priv fn Client.drain_imap_inbox(mut client: Client)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { ClientError } {
+    let slot = std.mem.replace(mut client.imap, .None)
+    let .Some(im) = move slot else { return }
+    let uids = match (try im.uid_search_after(client.account.last_uid)) {
+        .Ok(u) => u,
+        .Err(e) => {
+            imap.Client.close(move im)
+            fail ClientError { msg: "IMAP UID SEARCH failed: ${e.msg}" }
+        }
+    }
+    let fetched_list: Vec<imap.FetchedMsg> = []
+    let max_uid = client.account.last_uid
+    for uid in uids {
+        match (try im.uid_fetch_body(uid)) {
+            .Ok(.Some(msg)) => {
+                if uid > max_uid { max_uid = uid }
+                if (try im.uid_mark_processed(uid, true)) is .Err(_) { () }
+                fetched_list.push(msg)
+            }
+            .Ok(.None) => {
+                if uid > max_uid { max_uid = uid }
+            }
+            .Err(e) => {
+                imap.Client.close(move im)
+                fail ClientError { msg: "IMAP UID FETCH ${uid} failed: ${e.msg}" }
+            }
+        }
+    }
+    let prev = std.mem.replace(mut client.imap, .Some(move im))
+    if move prev is .Some(old) { imap.Client.close(move old) }
+
+    if max_uid > client.account.last_uid {
+        client.account.last_uid = max_uid
+        if (try client.store.update_imap_watermark(max_uid, client.account.uidvalidity)) is .Err(_) { () }
+    }
+    for msg in fetched_list {
+        client.process_raw_email(msg.raw.view_of())
+    }
+}
+
+/// Polls for the next Delta Chat event using IMAP IDLE (blocking up to `timeout_ms`).
+pub fn Client.poll_next_event(
+    mut client: Client,
+    timeout_ms: u64 = 1_000u64,
+) -> Option<ClientEvent>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { ClientError } {
+    if !client.pending_events.is_empty() {
+        let rest: Vec<ClientEvent> = []
+        let first = client.pending_events[0].clone()
+        for i in 1u64..client.pending_events.len() {
+            rest.push(client.pending_events[i].clone())
+        }
+        client.pending_events = rest
+        return .Some(first)
+    }
+
+    client.ensure_imap()?
+    client.drain_imap_inbox()?
+    if !client.pending_events.is_empty() {
+        return client.poll_next_event(0u64)?
+    }
+
+    if timeout_ms == 0u64 { return .None }
+
+    let slot = std.mem.replace(mut client.imap, .None)
+    let .Some(im) = move slot else { return .None }
+    let idle_res = try im.idle_once(timeout_ms)
+    match idle_res {
+        .Ok(got_update) => {
+            let prev = std.mem.replace(mut client.imap, .Some(move im))
+            if move prev is .Some(old) { imap.Client.close(move old) }
+            if got_update {
+                client.drain_imap_inbox()?
+                if !client.pending_events.is_empty() {
+                    return client.poll_next_event(0u64)?
+                }
+            }
+            .None
+        }
+        .Err(e) => {
+            imap.Client.close(move im)
+            fail ClientError { msg: "IMAP IDLE failed: ${e.msg}" }
+        }
+    }
+}

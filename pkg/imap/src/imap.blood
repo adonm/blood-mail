@@ -1,0 +1,280 @@
+/// Pure-Blood IMAP4rev1 + IDLE client over implicit TLS (port 993).
+namespace imap
+
+/// Mailbox metadata returned by `SELECT INBOX`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Mailbox {
+    pub exists: u64,
+    pub uidvalidity: u64,
+    pub uidnext: u64,
+}
+
+/// Fetched raw RFC 5322 email message with its IMAP UID.
+pub struct FetchedMsg {
+    pub uid: u64,
+    pub raw: Vec<u8>,
+}
+
+/// Persistent IMAP4rev1 session over TLS 1.3.
+pub linear struct Client {
+    priv conn: mail_tls.TlsConn,
+    priv tag_seq: u64,
+}
+
+priv fn imap_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    (try out.to_str()).ok() ?? "\"\""
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_literal_len(line: str) -> Option<u64> {
+    if !line.ends_with("}") { return .None }
+    let brace_opt: Option<u64> = .None
+    let i = line.len()
+    while i > 0u64 {
+        i -= 1u64
+        if line.byte(i) == '{' {
+            brace_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = brace_opt else { return .None }
+    if idx + 1u64 >= line.len() - 1u64 { return .None }
+    let num_v: view str = line[(idx + 1u64)..(line.len() - 1u64)]
+    parse_u64_digits(num_v.to_owned())
+}
+
+priv fn parse_select_line(line: str, mut mb: Mailbox) {
+    let up = std.text.upper(line)
+    if up.starts_with("* ") && up.ends_with(" EXISTS") {
+        let mid: view str = up[2u64..(up.len() - 7u64)]
+        if parse_u64_digits(mid.to_owned()) is .Some(n) { mb.exists = n }
+    }
+    if (try std.text.split_once(up, "[UIDVALIDITY ")) is .Ok(p) {
+        if (try std.text.split_once(p.after, "]")) is .Ok(p2) {
+            if parse_u64_digits(p2.before) is .Some(n) { mb.uidvalidity = n }
+        }
+    }
+    if (try std.text.split_once(up, "[UIDNEXT ")) is .Ok(p) {
+        if (try std.text.split_once(p.after, "]")) is .Ok(p2) {
+            if parse_u64_digits(p2.before) is .Some(n) { mb.uidnext = n }
+        }
+    }
+}
+
+/// Connects to `host:port` over TLS 1.3 and logs in to IMAP with `user` / `password`.
+pub fn Client.connect_and_login(
+    host: str,
+    port: u16,
+    user: str,
+    password: str,
+    timeout_ms: u64 = 15_000u64,
+) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { mail_tls.NetError } {
+    let conn = mail_tls.TlsConn.connect(host, port, timeout_ms)?
+    let greet = match (try conn.read_line(timeout_ms)) {
+        .Ok(l) => l,
+        .Err(e) => {
+            mail_tls.TlsConn.close(move conn)
+            fail e
+        }
+    }
+    if !greet.starts_with("* OK") {
+        mail_tls.TlsConn.close(move conn)
+        fail mail_tls.NetError { msg: "unexpected IMAP greeting: ${greet}" }
+    }
+    let client = Client { conn: move conn, tag_seq: 0u64 }
+    let cmd = "LOGIN ${imap_quote(user)} ${imap_quote(password)}"
+    if (try client.command_lines(cmd, timeout_ms)) is .Err(e) {
+        Client.close(move client)
+        fail e
+    }
+    client
+}
+
+/// Closes the IMAP session cleanly.
+pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { conn, .. } = move client
+    mail_tls.TlsConn.close(move conn)
+}
+
+priv fn Client.next_tag(mut client: Client) -> str {
+    client.tag_seq += 1u64
+    "A${client.tag_seq}"
+}
+
+priv fn Client.command_lines(
+    mut client: Client,
+    cmd: str,
+    timeout_ms: u64 = 15_000u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+    let tag = client.next_tag()
+    let wire = std.bytes.of_str("${tag} ${cmd}\r\n")
+    client.conn.write_all(wire.view_of(), timeout_ms)?
+    let lines: Vec<str> = []
+    let prefix = "${tag} "
+    loop {
+        let line = client.conn.read_line(timeout_ms)?
+        if line.starts_with(prefix) {
+            let rest: view str = line[prefix.len()..line.len()]
+            let rest_up = std.text.upper(rest.to_owned())
+            if !rest_up.starts_with("OK") {
+                fail mail_tls.NetError { msg: "IMAP ${cmd} failed: ${line}" }
+            }
+            return lines
+        }
+        lines.push(line)
+    }
+}
+
+/// Selects a mailbox (typically `"INBOX"`) and returns `EXISTS`, `UIDVALIDITY`, and `UIDNEXT`.
+pub fn Client.select(
+    mut client: Client,
+    mailbox: str = "INBOX",
+    timeout_ms: u64 = 15_000u64,
+) -> Mailbox needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+    let lines = client.command_lines("SELECT ${imap_quote(mailbox)}", timeout_ms)?
+    let mb = Mailbox { exists: 0u64, uidvalidity: 0u64, uidnext: 0u64 }
+    for line in lines {
+        parse_select_line(line, mut mb)
+    }
+    mb
+}
+
+/// Returns all UIDs strictly greater than `after_uid` currently in the selected mailbox.
+pub fn Client.uid_search_after(
+    mut client: Client,
+    after_uid: u64,
+    timeout_ms: u64 = 15_000u64,
+) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+    let start_uid = after_uid + 1u64
+    let lines = client.command_lines("UID SEARCH UID ${start_uid}:*", timeout_ms)?
+    let out: Vec<u64> = []
+    for line in lines {
+        let up = std.text.upper(line)
+        if up.starts_with("* SEARCH") {
+            let tail: view str = line[8u64..line.len()]
+            for tok in tail.to_owned().split(" ") {
+                if parse_u64_digits(tok) is .Some(uid) {
+                    if uid > after_uid {
+                        out.push(uid)
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Fetches the raw RFC 5322 message body (`BODY.PEEK[]`) for `uid`.
+pub fn Client.uid_fetch_body(
+    mut client: Client,
+    uid: u64,
+    timeout_ms: u64 = 30_000u64,
+) -> Option<FetchedMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+    let tag = client.next_tag()
+    let wire = std.bytes.of_str("${tag} UID FETCH ${uid} (UID BODY.PEEK[])\r\n")
+    client.conn.write_all(wire.view_of(), timeout_ms)?
+    let prefix = "${tag} "
+    let fetched: Option<Vec<u8>> = .None
+    loop {
+        let line = client.conn.read_line(timeout_ms)?
+        if line.starts_with(prefix) {
+            let rest: view str = line[prefix.len()..line.len()]
+            if !std.text.upper(rest.to_owned()).starts_with("OK") {
+                fail mail_tls.NetError { msg: "IMAP UID FETCH ${uid} failed: ${line}" }
+            }
+            return match fetched {
+                .Some(raw) => .Some(FetchedMsg { uid, raw }),
+                .None => .None,
+            }
+        }
+        if parse_literal_len(line) is .Some(lit_len) {
+            let body = client.conn.read_exact(lit_len, timeout_ms)?
+            // Consume the trailing `)` line after the literal
+            let _ = client.conn.read_line(timeout_ms)?
+            if fetched.is_none() {
+                fetched = .Some(body)
+            }
+        }
+    }
+}
+
+/// Marks `uid` as `\Seen` (and optionally `\Deleted` + `EXPUNGE` to keep Chatmail inbox clean).
+pub fn Client.uid_mark_processed(
+    mut client: Client,
+    uid: u64,
+    delete_and_expunge: bool = true,
+    timeout_ms: u64 = 15_000u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+    let flags = if delete_and_expunge { "(\\Seen \\Deleted)" } else { "(\\Seen)" }
+    let _ = client.command_lines("UID STORE ${uid} +FLAGS.SILENT ${flags}", timeout_ms)?
+    if delete_and_expunge {
+        let _ = client.command_lines("EXPUNGE", timeout_ms)?
+    }
+}
+
+/// Sends `NOOP` as a lightweight connection keepalive.
+pub fn Client.noop(mut client: Client, timeout_ms: u64 = 10_000u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { mail_tls.NetError } {
+    let _ = client.command_lines("NOOP", timeout_ms)?
+}
+
+/// Enters IMAP `IDLE` for up to `wait_ms` and exits cleanly with `DONE`.
+/// Returns `true` if the server pushed an untagged notification (e.g. `* N EXISTS`).
+pub fn Client.idle_once(
+    mut client: Client,
+    wait_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+    let tag = client.next_tag()
+    let wire = std.bytes.of_str("${tag} IDLE\r\n")
+    client.conn.write_all(wire.view_of(), 10_000u64)?
+    let cont = client.conn.read_line(10_000u64)?
+    if !cont.starts_with("+") {
+        // Server rejected IDLE or sent an immediate tagged response
+        return false
+    }
+    let got_update = false
+    if client.conn.try_read_line(wait_ms)? is .Some(untagged) {
+        let up = std.text.upper(untagged)
+        if up.contains("EXISTS") || up.contains("RECENT") || up.contains("FETCH") {
+            got_update = true
+        }
+    }
+    let done_wire = std.bytes.of_str("DONE\r\n")
+    client.conn.write_all(done_wire.view_of(), 10_000u64)?
+    let prefix = "${tag} "
+    loop {
+        let line = client.conn.read_line(10_000u64)?
+        if line.starts_with(prefix) {
+            return got_update
+        }
+        let up = std.text.upper(line)
+        if up.contains("EXISTS") || up.contains("RECENT") {
+            got_update = true
+        }
+    }
+}

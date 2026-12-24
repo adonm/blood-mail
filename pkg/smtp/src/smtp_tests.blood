@@ -1,0 +1,8 @@
+namespace smtp
+
+test "smtp: RFC 5321 dot-stuffing escapes leading periods and normalizes CRLF" {
+    let raw = std.bytes.of_str("Subject: hi\n\n.leading dot\r\nnormal\n.")
+    let stuffed = dot_stuff(raw.view_of())
+    let s = std.text.from_utf8(stuffed)?
+    assert s == "Subject: hi\r\n\r\n..leading dot\r\nnormal\r\n..\r\n.\r\n"
+}

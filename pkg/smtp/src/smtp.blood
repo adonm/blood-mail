@@ -1,0 +1,121 @@
+/// Pure-Blood SMTP over implicit TLS (port 465) client (`EHLO`, `AUTH PLAIN`, RFC 5321 dot-stuffing).
+namespace smtp
+
+priv fn smtp_read_response(mut conn: mail_tls.TlsConn, timeout_ms: u64) -> (u16, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { mail_tls.NetError } {
+    let code: u16 = 0u16
+    let last_line: str = ""
+    loop {
+        let line = conn.read_line(timeout_ms)?
+        last_line = line.clone()
+        if line.len() < 3u64 {
+            fail mail_tls.NetError { msg: "malformed SMTP reply: ${line}" }
+        }
+        let c0 = line.byte(0u64)
+        let c1 = line.byte(1u64)
+        let c2 = line.byte(2u64)
+        if c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9' {
+            fail mail_tls.NetError { msg: "invalid SMTP status code: ${line}" }
+        }
+        code = ((c0 - '0').to_u16() * 100u16) + ((c1 - '0').to_u16() * 10u16) + (c2 - '0').to_u16()
+        if line.len() == 3u64 || line.byte(3u64) != '-' {
+            break
+        }
+    }
+    (code, last_line)
+}
+
+priv fn smtp_send_cmd(mut conn: mail_tls.TlsConn, cmd: str, expected_code: u16, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { mail_tls.NetError } {
+    let wire = std.bytes.of_str("${cmd}\r\n")
+    conn.write_all(wire.view_of(), timeout_ms)?
+    let (code, line) = smtp_read_response(mut conn, timeout_ms)?
+    if code != expected_code {
+        fail mail_tls.NetError { msg: "SMTP command failed (expected ${expected_code}, got ${code}): ${line}" }
+    }
+}
+
+/// Applies RFC 5321 §4.5.2 dot-stuffing and appends `\r\n.\r\n`.
+pub fn dot_stuff(raw_rfc5322: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw_rfc5322.len() + 32u64)
+    let at_line_start = true
+    let i: u64 = 0u64
+    let n = raw_rfc5322.len()
+    while i < n {
+        let b = raw_rfc5322[i]
+        if at_line_start && b == '.' {
+            out.push_byte('.')
+        }
+        if b == '\r' && i + 1u64 < n && raw_rfc5322[i + 1u64] == '\n' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            at_line_start = true
+            i += 2u64
+        } else if b == '\n' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            at_line_start = true
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            at_line_start = false
+            i += 1u64
+        }
+    }
+    if !at_line_start {
+        out.push_str("\r\n")
+    }
+    out.push_str(".\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// SMTP server connection and envelope metadata.
+@derive(std.Eq, std.Show)
+pub struct Delivery {
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub password: str,
+    pub mail_from: str,
+    pub rcpt_to: str,
+}
+
+/// Sends one RFC 5322 email message over implicit TLS SMTP (`AUTH PLAIN`).
+pub fn send_mail(
+    delivery: Delivery,
+    raw_rfc5322: [u8],
+    timeout_ms: u64 = 20_000u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { mail_tls.NetError } {
+    let conn = mail_tls.TlsConn.connect(delivery.host, delivery.port, timeout_ms)?
+    defer mail_tls.TlsConn.close(move conn)
+
+    let (greet_code, greet_line) = smtp_read_response(mut conn, timeout_ms)?
+    if greet_code != 220u16 {
+        fail mail_tls.NetError { msg: "unexpected SMTP greeting ${greet_code}: ${greet_line}" }
+    }
+    smtp_send_cmd(mut conn, "EHLO localhost", 250u16, timeout_ms)?
+
+    // SASL AUTH PLAIN: base64("\0user\0password")
+    let auth_buf = std.bytes.Bytes.with_capacity(delivery.user.len() + delivery.password.len() + 2u64)
+    auth_buf.push_byte(0u8)
+    auth_buf.push_str(delivery.user)
+    auth_buf.push_byte(0u8)
+    auth_buf.push_str(delivery.password)
+    let auth_b64 = std.enc.base64_str(auth_buf.view_of(), .Standard)
+    smtp_send_cmd(mut conn, "AUTH PLAIN ${auth_b64}", 235u16, timeout_ms)?
+
+    smtp_send_cmd(mut conn, "MAIL FROM:<${delivery.mail_from}>", 250u16, timeout_ms)?
+    smtp_send_cmd(mut conn, "RCPT TO:<${delivery.rcpt_to}>", 250u16, timeout_ms)?
+    smtp_send_cmd(mut conn, "DATA", 354u16, timeout_ms)?
+
+    let stuffed = dot_stuff(raw_rfc5322)
+    conn.write_all(stuffed.view_of(), timeout_ms)?
+    let (data_code, data_line) = smtp_read_response(mut conn, timeout_ms)?
+    if data_code != 250u16 {
+        fail mail_tls.NetError { msg: "SMTP DATA rejected (${data_code}): ${data_line}" }
+    }
+    if (try smtp_send_cmd(mut conn, "QUIT", 221u16, 3_000u64)) is .Err(_) { () }
+}

@@ -1,0 +1,181 @@
+namespace deltachat
+
+test "chatmail: parse /new JSON response" {
+    let c = parse_chatmail_new_json(r#"{"email":"abc123@nine.testrun.org","password":"secret"}"#, "nine.testrun.org")?
+    assert c.email == "abc123@nine.testrun.org"
+    assert c.password == "secret"
+    assert c.imap_port == 993u16
+    assert c.smtp_port == 465u16
+}
+
+test "pgpmime: Autocrypt header, PGP/MIME encrypted build + parse + decrypt round-trip" {
+    provide { std.sys.Host } {
+        let alice = openpgp.pgp_generate_keypair("alice@nine.testrun.org", 1798043685u32)?
+        let bob = openpgp.pgp_generate_keypair("bob@nine.testrun.org", 1798043685u32)?
+
+        let extras: Vec<(str, str)> = [("Secure-Join", "vc-contact-confirm")]
+        let raw_mail = build_encrypted_mime(
+            alice,
+            bob.public_key(),
+            mime.Envelope {
+                from_name: "Lark",
+                from_addr: "alice@nine.testrun.org",
+                to_addr: "bob@nine.testrun.org",
+                subject: "Chat",
+                msg_id: "<test1@nine.testrun.org>",
+                date_hdr: mime.format_rfc2822_date(1798043685i64),
+            },
+            1798043685u32,
+            extras.view_of(),
+            "Hello from pure-Blood Delta Chat!",
+        )?
+
+        let outer = mime.parse(raw_mail.view_of())
+        assert mime.extract_email(mime.get_header(outer.headers.view_of(), "From") ?? "") == "alice@nine.testrun.org"
+        let .Some(ac_val) = mime.get_header(outer.headers.view_of(), "Autocrypt") else { assert false; return }
+        let .Some(ac) = mime.parse_autocrypt(ac_val) else { assert false; return }
+        assert ac.addr == "alice@nine.testrun.org"
+        let sender_pub = openpgp.pgp_parse_public_key(ac.keydata.view_of())?
+        assert sender_pub.primary_fpr == alice.primary_fpr
+
+        let .Some(armor) = outer.pgp_encrypted_armor else { assert false; return }
+        let pgp_bin = openpgp.pgp_armor_decode(armor)?
+        let dec = openpgp.pgp_decrypt_and_verify(bob, pgp_bin.view_of(), .Some(sender_pub))?
+        assert dec.verified
+
+        let inner = mime.parse(dec.plaintext.view_of())
+        assert mime.get_header(inner.headers.view_of(), "Secure-Join") == .Some("vc-contact-confirm")
+        assert inner.text_body.trim() == "Hello from pure-Blood Delta Chat!"
+    }
+}
+
+test "securejoin: QR URL format and 4-step verified contact inviter handshake" {
+    provide { std.sys.Host } {
+        let bot = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
+        let peer = openpgp.pgp_generate_keypair("sam@nine.testrun.org", 1798043685u32)?
+        let bot_fpr = openpgp.pgp_fingerprint_hex(bot.primary_fpr)
+
+        let qr = build_securejoin_qr(SecureJoinQrParams {
+            fpr_hex: bot_fpr.clone(),
+            invitenumber: "invABC",
+            auth: "authXYZ",
+            addr: "lark@nine.testrun.org",
+            display_name: "Lark",
+        })
+        assert qr == "https://i.delta.chat/#${bot_fpr}&i=invABC&s=authXYZ&a=lark%40nine.testrun.org&n=Lark"
+
+        let a1 = evaluate_securejoin_inviter(
+            SecureJoinInbound {
+                step_raw: "vc-request",
+                our_fpr_hex: bot_fpr.clone(),
+                from_addr: "sam@nine.testrun.org",
+                from_name: "Sam",
+                msg_id: "<m1@nine.testrun.org>",
+                invitenumber_hdr: .Some("invABC"),
+                auth_hdr: .None,
+                fpr_hdr: .None,
+                encrypted_and_verified: false,
+                peer_pub_opt: .None,
+            },
+            { i => i == "invABC" },
+            { a => a == "authXYZ" },
+        )
+        assert a1 is .SendAuthRequired { to_addr: "sam@nine.testrun.org", .. }
+
+        let a2 = evaluate_securejoin_inviter(
+            SecureJoinInbound {
+                step_raw: "vc-request-with-auth",
+                our_fpr_hex: bot_fpr.clone(),
+                from_addr: "sam@nine.testrun.org",
+                from_name: "Sam",
+                msg_id: "<m2@nine.testrun.org>",
+                invitenumber_hdr: .None,
+                auth_hdr: .Some("authXYZ"),
+                fpr_hdr: .Some(bot_fpr.clone()),
+                encrypted_and_verified: true,
+                peer_pub_opt: .Some(peer.public_key()),
+            },
+            { i => i == "invABC" },
+            { a => a == "authXYZ" },
+        )
+        assert a2 is .ConfirmVerified { contact_addr: "sam@nine.testrun.org", .. }
+
+        let a3 = evaluate_securejoin_inviter(
+            SecureJoinInbound {
+                step_raw: "vc-request-with-auth",
+                our_fpr_hex: bot_fpr.clone(),
+                from_addr: "sam@nine.testrun.org",
+                from_name: "Sam",
+                msg_id: "<m3@nine.testrun.org>",
+                invitenumber_hdr: .None,
+                auth_hdr: .Some("authXYZ"),
+                fpr_hdr: .Some(bot_fpr),
+                encrypted_and_verified: false,
+                peer_pub_opt: .Some(peer.public_key()),
+            },
+            { i => i == "invABC" },
+            { a => a == "authXYZ" },
+        )
+        assert a3 is .Ignore { .. }
+    }
+}
+
+test "store: account, invite tokens, verified contacts CRUD and mid deduplication" {
+    provide { std.sys.Host } {
+        let store = DcStore.open_memory()?
+        defer DcStore.close(move store)
+
+        let sk = openpgp.pgp_generate_keypair("bot@nine.testrun.org", 1798043685u32)?
+        let fpr = openpgp.pgp_fingerprint_hex(sk.primary_fpr)
+        store.save_account(AccountRecord {
+            addr: "bot@nine.testrun.org",
+            imap_host: "nine.testrun.org",
+            imap_port: 993u16,
+            imap_user: "bot@nine.testrun.org",
+            imap_pass: "pw",
+            smtp_host: "nine.testrun.org",
+            smtp_port: 465u16,
+            smtp_user: "bot@nine.testrun.org",
+            smtp_pass: "pw",
+            display_name: "Lark",
+            is_bot: true,
+            priv_key: sk.raw_secret_bytes.clone(),
+            pub_key: sk.raw_public_bytes.clone(),
+            fingerprint: fpr.clone(),
+            last_uid: 0u64,
+            uidvalidity: 0u64,
+        })?
+
+        let .Some(acc) = store.get_account()? else { assert false; return }
+        assert acc.addr == "bot@nine.testrun.org"
+        assert acc.fingerprint == fpr
+
+        store.save_invite_tokens("inv123", "auth456", 100i64)?
+        assert store.has_invitenumber("inv123")
+        assert store.has_auth_token("auth456")
+        assert !store.has_auth_token("wrong")
+
+        let peer = openpgp.pgp_generate_keypair("sam@nine.testrun.org", 1798043685u32)?
+        let c = store.upsert_contact(ContactUpsert {
+            addr: "Sam@Nine.Testrun.Org",
+            display_name: "Sam",
+            authname: "Sam",
+            fingerprint: openpgp.pgp_fingerprint_hex(peer.primary_fpr),
+            pub_key: peer.raw_public_bytes.clone(),
+            verified: true,
+            is_bot: false,
+            now_s: 200i64,
+        })?
+        assert c.verified
+        let list = store.list_verified_contacts("bot@nine.testrun.org")?
+        assert list.len() == 1u64
+        assert list[0].addr == "sam@nine.testrun.org"
+
+        assert store.mark_mid_if_new("<m1@nine.testrun.org>", 1000i64)
+        assert !store.mark_mid_if_new("<m1@nine.testrun.org>", 1001i64)
+
+        let del = store.delete_contact(c.id)?
+        assert del == .Some("sam@nine.testrun.org")
+        assert store.list_verified_contacts("bot@nine.testrun.org")?.is_empty()
+    }
+}

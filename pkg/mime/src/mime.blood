@@ -1,0 +1,498 @@
+/// Pure-Blood RFC 5322, RFC 2047, Quoted-Printable, multipart MIME, and Autocrypt parser & builder.
+namespace mime
+
+/// A single RFC 5322 header pair (unfolded).
+@derive(std.Eq, std.Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// Parsed `Autocrypt` header (`addr=...; prefer-encrypt=...; keydata=...`).
+@derive(std.Eq, std.Show)
+pub struct AutocryptHeader {
+    pub addr: str,
+    pub prefer_encrypt: str,
+    pub keydata: Vec<u8>,
+}
+
+/// Extracted attachment (e.g. Delta Chat voice note audio file).
+@derive(std.Eq, std.Show)
+pub struct Attachment {
+    pub content_type: str,
+    pub filename: str,
+    pub is_voice: bool,
+    pub data: Vec<u8>,
+}
+
+/// Parsed RFC 5322 / MIME email message (outer or decrypted inner Memory-Hole MIME).
+pub struct Message {
+    pub headers: Vec<Header>,
+    pub text_body: str,
+    pub pgp_encrypted_armor: Option<str>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// Extracts an email address from a header like `"Lark" <lark@nine.testrun.org>` or `lark@nine.testrun.org`.
+pub fn extract_email(raw: str) -> str {
+    let t = raw.trim()
+    if (try std.text.split_once(t, "<")) is .Ok(p1) {
+        if (try std.text.split_once(p1.after, ">")) is .Ok(p2) {
+            return std.text.lower(p2.before.trim())
+        }
+    }
+    std.text.lower(t)
+}
+
+/// Extracts a display name from `"Alice Smith" <alice@example.org>` (empty if none).
+pub fn extract_display_name(raw: str) -> str {
+    let t = raw.trim()
+    if (try std.text.split_once(t, "<")) is .Ok(p1) {
+        let name = p1.before.trim()
+        let unq = if name.starts_with("\"") && name.ends_with("\"") && name.len() >= 2u64 {
+            let v: view str = name[1u64..(name.len() - 1u64)]
+            v.to_owned()
+        } else {
+            name
+        }
+        return decode_rfc2047(unq).trim()
+    }
+    ""
+}
+
+/// Looks up the first header matching `name` (case-insensitive).
+pub fn get_header(headers: [Header], name: str) -> Option<str> {
+    let want = std.text.lower(name)
+    for i in 0u64..headers.len() {
+        if std.text.lower(headers[i].name) == want {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Splits raw RFC 5322 message bytes into `(header_section_bytes, body_bytes)`.
+priv fn split_headers_body(raw: [u8]) -> (u64, u64) {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' {
+            return (i, i + 4u64)
+        }
+        if i + 1u64 < n && raw[i] == '\n' && raw[i + 1u64] == '\n' {
+            return (i, i + 2u64)
+        }
+        i += 1u64
+    }
+    (n, n)
+}
+
+/// Parses unfolded RFC 5322 headers from the header block text.
+pub fn parse_headers(hdr_text: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let cur_name: str = ""
+    let cur_val = std.bytes.Bytes.new()
+    for raw_line in hdr_text.lines() {
+        let line = if raw_line.ends_with("\r") {
+            let v: view str = raw_line[0u64..(raw_line.len() - 1u64)]
+            v.to_owned()
+        } else {
+            raw_line
+        }
+        if line.is_empty() { continue }
+        let first = line.byte(0u64)
+        if (first == ' ' || first == '\t') && !cur_name.is_empty() {
+            cur_val.push_byte(' ')
+            cur_val.push_str(line.trim())
+            continue
+        }
+        if !cur_name.is_empty() {
+            let v_str = (try cur_val.to_str()).ok() ?? ""
+            out.push(Header { name: cur_name, value: v_str.trim() })
+            cur_val.clear()
+        }
+        if (try std.text.split_once(line, ":")) is .Ok(pair) {
+            cur_name = pair.before.trim()
+            cur_val.push_str(pair.after.trim())
+        } else {
+            cur_name = ""
+        }
+    }
+    if !cur_name.is_empty() {
+        let v_str = (try cur_val.to_str()).ok() ?? ""
+        out.push(Header { name: cur_name, value: v_str.trim() })
+    }
+    out
+}
+
+/// Parses an `Autocrypt: addr=...; prefer-encrypt=...; keydata=...` header value.
+pub fn parse_autocrypt(value: str) -> Option<AutocryptHeader> {
+    let addr: str = ""
+    let prefer: str = ""
+    let b64 = std.bytes.Bytes.new()
+    for part in value.split(";") {
+        let trimmed = part.trim()
+        if (try std.text.split_once(trimmed, "=")) is .Ok(kv) {
+            let k = std.text.lower(kv.before.trim())
+            let v = kv.after.trim()
+            if k == "addr" {
+                addr = std.text.lower(v)
+            } else if k == "prefer-encrypt" {
+                prefer = std.text.lower(v)
+            } else if k == "keydata" {
+                for i in 0u64..v.len() {
+                    let c = v.byte(i)
+                    if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+                        b64.push_byte(c)
+                    }
+                }
+            }
+        }
+    }
+    if addr.is_empty() || b64.is_empty() { return .None }
+    let .Ok(keydata) = (try std.enc.base64_decode_vec(b64.view_of(), .Standard)) else { return .None }
+    .Some(AutocryptHeader { addr, prefer_encrypt: prefer, keydata })
+}
+
+/// Formats an RFC-compliant folded `Autocrypt` header value for `addr` and binary OpenPGP public key.
+pub fn format_autocrypt(addr: str, pub_key_bytes: [u8]) -> str {
+    let b64 = std.enc.base64_str(pub_key_bytes, .Standard)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 128u64)
+    out.push_str("addr=")
+    out.push_str(addr)
+    out.push_str("; prefer-encrypt=mutual; type=1; keydata=\r\n")
+    let pos: u64 = 0u64
+    while pos < b64.len() {
+        let end = if pos + 72u64 < b64.len() { pos + 72u64 } else { b64.len() }
+        out.push_byte(' ')
+        let chunk: view str = b64[pos..end]
+        out.push_str(chunk.to_owned())
+        if end < b64.len() {
+            out.push_str("\r\n")
+        }
+        pos = end
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Decodes Quoted-Printable bytes (RFC 2045 §6.7).
+pub fn decode_quoted_printable(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '=' {
+            if i + 2u64 < n && raw[i + 1u64] == '\r' && raw[i + 2u64] == '\n' {
+                i += 3u64
+                continue
+            }
+            if i + 1u64 < n && raw[i + 1u64] == '\n' {
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < n {
+                if hex_nibble(raw[i + 1u64]) is .Some(hi) && hex_nibble(raw[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes basic RFC 2047 `=?utf-8?B?...?=` and `=?utf-8?Q?...?=` encoded words.
+pub fn decode_rfc2047(input: str) -> str {
+    if !input.contains("=?") { return input.clone() }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos < n {
+        let tail: view str = input[pos..n]
+        let tail_s = tail.to_owned()
+        let found = match (try tail_s.find("=?")) {
+            .Ok(idx) => idx,
+            .Err(_) => {
+                out.push_str(tail_s)
+                break
+            }
+        }
+        if found > 0u64 {
+            let pre: view str = tail_s[0u64..found]
+            out.push_str(pre.to_owned())
+        }
+        let rest_start = pos + found + 2u64
+        let rest_v: view str = input[rest_start..n]
+        let rest_s = rest_v.to_owned()
+        let end_idx = match (try rest_s.find("?=")) {
+            .Ok(idx) => idx,
+            .Err(_) => {
+                out.push_str("=?")
+                out.push_str(rest_s)
+                break
+            }
+        }
+        let word_v: view str = rest_s[0u64..end_idx]
+        let parts = word_v.to_owned().split("?")
+        if parts.len() == 3u64 {
+            let enc = std.text.upper(parts[1])
+            if enc == "B" {
+                let b_in = std.bytes.of_str(parts[2])
+                if (try std.enc.base64_decode_vec(b_in.view_of(), .Standard)) is .Ok(bytes) {
+                    out.push_bytes(bytes.view_of())
+                }
+            } else if enc == "Q" {
+                let q = parts[2].replace("_", " ")
+                let qb = std.bytes.of_str(q)
+                let dec = decode_quoted_printable(qb.view_of())
+                out.push_bytes(dec.view_of())
+            } else {
+                out.push_str(parts[2])
+            }
+        } else {
+            out.push_str(word_v.to_owned())
+        }
+        pos = rest_start + end_idx + 2u64
+    }
+    (try out.to_str()).ok() ?? input.clone()
+}
+
+priv fn extract_mime_param(header_val: str, param_name: str) -> Option<str> {
+    let want = std.text.lower(param_name)
+    for part in header_val.split(";") {
+        let t = part.trim()
+        if (try std.text.split_once(t, "=")) is .Ok(kv) {
+            if std.text.lower(kv.before.trim()) == want {
+                let v = kv.after.trim()
+                if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2u64 {
+                    let inner: view str = v[1u64..(v.len() - 1u64)]
+                    return .Some(inner.to_owned())
+                }
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn decode_transfer_encoding(body: [u8], cte_opt: Option<str>) -> Vec<u8> {
+    let cte = match cte_opt {
+        .Some(s) => std.text.lower(s.trim()),
+        .None => "",
+    }
+    if cte == "base64" {
+        let clean = std.bytes.Bytes.with_capacity(body.len())
+        for i in 0u64..body.len() {
+            let c = body[i]
+            if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+                clean.push_byte(c)
+            }
+        }
+        if (try std.enc.base64_decode_vec(clean.view_of(), .Standard)) is .Ok(v) {
+            return v
+        }
+    } else if cte == "quoted-printable" {
+        return decode_quoted_printable(body)
+    }
+    let copy = std.bytes.Bytes.with_capacity(body.len())
+    copy.push_bytes(body)
+    std.bytes.Bytes.into_vec(move copy)
+}
+
+priv fn find_subslice(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > haystack.len() { return .None }
+    let limit = haystack.len() - needle.len()
+    let i = start
+    while i <= limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn walk_mime_entity(
+    raw: [u8],
+    mut text_out: str,
+    mut armor_out: Option<str>,
+    mut attachments: Vec<Attachment>,
+    depth: u64,
+) -> Vec<Header> {
+    let (hdr_end, body_start) = split_headers_body(raw)
+    let hdr_str = (try std.text.from_utf8_slice(raw[0u64..hdr_end])).ok() ?? ""
+    let headers = parse_headers(hdr_str)
+    let body = raw[body_start..raw.len()]
+    if depth > 6u64 { return headers }
+
+    let ct_full = get_header(headers.view_of(), "Content-Type") ?? "text/plain; charset=utf-8"
+    let ct_base = match (try std.text.split_once(ct_full, ";")) {
+        .Ok(p) => std.text.lower(p.before.trim()),
+        .Err(_) => std.text.lower(ct_full.trim()),
+    }
+
+    if ct_base.starts_with("multipart/") {
+        if extract_mime_param(ct_full, "boundary") is .Some(boundary) && !boundary.is_empty() {
+            let delim = std.bytes.of_str("--${boundary}")
+            let pos: u64 = 0u64
+            let parts: Vec<Vec<u8>> = []
+            while find_subslice(body, delim.view_of(), pos) is .Some(idx) {
+                let after = idx + delim.len()
+                if !parts.is_empty() {
+                    // Trim trailing CRLF before boundary
+                    let part_end = if idx >= 2u64 && body[idx - 2u64] == '\r' && body[idx - 1u64] == '\n' {
+                        idx - 2u64
+                    } else if idx >= 1u64 && body[idx - 1u64] == '\n' {
+                        idx - 1u64
+                    } else {
+                        idx
+                    }
+                    let last_idx = parts.len() - 1u64
+                    if part_end >= pos {
+                        let pb = std.bytes.Bytes.with_capacity(part_end - pos)
+                        pb.push_bytes(body[pos..part_end])
+                        parts[last_idx] = std.bytes.Bytes.into_vec(move pb)
+                    }
+                }
+                if after + 2u64 <= body.len() && body[after] == '-' && body[after + 1u64] == '-' {
+                    break
+                }
+                let next_start = if after + 2u64 <= body.len() && body[after] == '\r' && body[after + 1u64] == '\n' {
+                    after + 2u64
+                } else if after + 1u64 <= body.len() && body[after] == '\n' {
+                    after + 1u64
+                } else {
+                    after
+                }
+                parts.push([])
+                pos = next_start
+            }
+            for part in parts {
+                if part.is_empty() { continue }
+                let _ = walk_mime_entity(part.view_of(), mut text_out, mut armor_out, mut attachments, depth + 1u64)
+            }
+            return headers
+        }
+    }
+
+    let decoded = decode_transfer_encoding(body, get_header(headers.view_of(), "Content-Transfer-Encoding"))
+    let disp = get_header(headers.view_of(), "Content-Disposition") ?? ""
+    let is_attachment = std.text.lower(disp).contains("attachment")
+    let is_voice = get_header(headers.view_of(), "Chat-Voice-Message").is_some()
+        || ct_base.starts_with("audio/")
+
+    if ct_base == "application/octet-stream" || ct_base == "application/pgp-encrypted" {
+        if (try std.text.from_utf8_slice(decoded.view_of())) is .Ok(s) {
+            if s.contains("-----BEGIN PGP MESSAGE-----") {
+                armor_out = .Some(s)
+                return headers
+            }
+        }
+    }
+
+    if ct_base == "text/plain" && !is_attachment {
+        if (try std.text.from_utf8_slice(decoded.view_of())) is .Ok(s) {
+            if s.contains("-----BEGIN PGP MESSAGE-----") && armor_out.is_none() {
+                armor_out = .Some(s)
+            } else if text_out.is_empty() {
+                text_out = s
+            }
+        }
+    } else if is_voice || is_attachment {
+        let fname = extract_mime_param(disp, "filename")
+            ?? extract_mime_param(ct_full, "name")
+            ?? (if is_voice { "voice.aac" } else { "attachment.bin" })
+        attachments.push(Attachment {
+            content_type: ct_base,
+            filename: decode_rfc2047(fname),
+            is_voice,
+            data: decoded,
+        })
+    }
+    headers
+}
+
+/// Parses a complete RFC 5322 / MIME message into headers, text body, optional PGP armor, and attachments.
+pub fn parse(raw: [u8]) -> Message {
+    let text_out: str = ""
+    let armor_out: Option<str> = .None
+    let attachments: Vec<Attachment> = []
+    let headers = walk_mime_entity(raw, mut text_out, mut armor_out, mut attachments, 0u64)
+    Message {
+        headers,
+        text_body: text_out,
+        pgp_encrypted_armor: armor_out,
+        attachments,
+    }
+}
+
+/// Formats an RFC 5322 `Message-ID` from caller-supplied random bytes and domain.
+pub fn format_message_id(rand_bytes: [u8], domain: str) -> str {
+    let hex = std.enc.hex_str(rand_bytes)
+    "<Mr.${hex}@${domain}>"
+}
+
+priv fn pad2_u8(v: u8) -> str {
+    if v < 10u8 { "0${v}" } else { "${v}" }
+}
+
+/// Formats a Unix timestamp in seconds as an RFC 2822 UTC `Date` header value.
+pub fn format_rfc2822_date(unix_s: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: unix_s * 1_000_000_000i64 })
+    let wd = std.time.weekday_short(std.time.weekday(dt.date))
+    let mon = std.time.month_short(dt.date.month)
+    "${wd}, ${pad2_u8(dt.date.day)} ${mon} ${dt.date.year} ${pad2_u8(dt.time.hour)}:${pad2_u8(dt.time.minute)}:${pad2_u8(dt.time.second)} +0000"
+}
+
+/// Envelope metadata for building outgoing MIME / PGP/MIME Delta Chat emails.
+@derive(std.Eq, std.Show)
+pub struct Envelope {
+    pub from_name: str,
+    pub from_addr: str,
+    pub to_addr: str,
+    pub subject: str,
+    pub msg_id: str,
+    pub date_hdr: str,
+}
+
+/// Builds a cleartext RFC 5322 message (used e.g. for SecureJoin `vc-auth-required` before encryption).
+pub fn build_cleartext(
+    env: Envelope,
+    autocrypt_pub: [u8],
+    extra_headers: [(str, str)],
+    body_text: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("MIME-Version: 1.0\r\n")
+    out.push_str("From: \"${env.from_name}\" <${env.from_addr}>\r\n")
+    out.push_str("To: <${env.to_addr}>\r\n")
+    out.push_str("Date: ${env.date_hdr}\r\n")
+    out.push_str("Message-ID: ${env.msg_id}\r\n")
+    out.push_str("Subject: ${env.subject}\r\n")
+    out.push_str("Chat-Version: 1.0\r\n")
+    out.push_str("Autocrypt: ${format_autocrypt(env.from_addr, autocrypt_pub)}\r\n")
+    for i in 0u64..extra_headers.len() {
+        let (k, v) = extra_headers[i]
+        out.push_str("${k}: ${v}\r\n")
+    }
+    out.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+    out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n")
+    out.push_str(body_text)
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}

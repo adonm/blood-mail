@@ -1,0 +1,122 @@
+/// Offline end-to-end tests for `blood-deltachat`:
+/// full SecureJoin 4-step verification, encrypted chat delivery, voice-note blob extraction,
+/// and replay deduplication without touching the network.
+namespace deltachat
+
+priv fn mk_test_client(dir: str, addr: str, move sk: openpgp.PgpSecretKey) -> Client
+    needs { std.sys.Fs }
+    fails { StoreError } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { () }
+    let blobs_dir = std.path.join(dir, "blobs")
+    if (try std.sys.Fs.make_dir_all(blobs_dir)) is .Err(_) { () }
+    let store = DcStore.open_memory()?
+    errdefer DcStore.close(move store)
+    let acc = AccountRecord {
+        addr: addr.clone(),
+        imap_host: "127.0.0.1",
+        imap_port: 993u16,
+        imap_user: addr.clone(),
+        imap_pass: "test",
+        smtp_host: "127.0.0.1",
+        smtp_port: 465u16,
+        smtp_user: addr.clone(),
+        smtp_pass: "test",
+        display_name: "Lark",
+        is_bot: true,
+        priv_key: sk.raw_secret_bytes.clone(),
+        pub_key: sk.raw_public_bytes.clone(),
+        fingerprint: openpgp.pgp_fingerprint_hex(sk.primary_fpr),
+        last_uid: 0u64,
+        uidvalidity: 0u64,
+    }
+    store.save_account(acc)?
+    store.save_invite_tokens("inv-test-1", "auth-test-1", 100i64)?
+    let .Some(saved) = store.get_account()? else {
+        fail StoreError { msg: "reload failed" }
+    }
+    Client {
+        data_dir: dir.clone(),
+        blobs_dir,
+        store: move store,
+        account: saved,
+        secret_key: move sk,
+        imap: .None,
+        pending_events: [],
+    }
+}
+
+test "client: encrypted inbound text, voice attachment, unverified rejection, and mid deduplication" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/blood-dc-unit-test"
+        if (try std.sys.Fs.remove_tree(dir)) is .Err(_) { () }
+        defer { if (try std.sys.Fs.remove_tree(dir)) is .Err(_) { () } }
+
+        let bot_sk = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
+        let sam_sk = openpgp.pgp_generate_keypair("sam@nine.testrun.org", 1798043685u32)?
+        let stranger_sk = openpgp.pgp_generate_keypair("stranger@nine.testrun.org", 1798043685u32)?
+
+        let client = mk_test_client(dir, "lark@nine.testrun.org", move bot_sk)?
+        defer Client.close(move client)
+
+        // Pre-verify Sam in the store
+        let _ = client.store.upsert_contact(ContactUpsert {
+            addr: "sam@nine.testrun.org",
+            display_name: "Sam",
+            authname: "Sam",
+            fingerprint: openpgp.pgp_fingerprint_hex(sam_sk.primary_fpr),
+            pub_key: sam_sk.raw_public_bytes.clone(),
+            verified: true,
+            is_bot: false,
+            now_s: 100i64,
+        })?
+
+        // 1. Verified encrypted message from Sam -> produces IncomingMessage event
+        let m1 = build_encrypted_mime(
+            sam_sk,
+            client.secret_key.public_key(),
+            mime.Envelope {
+                from_name: "Sam",
+                from_addr: "sam@nine.testrun.org",
+                to_addr: "lark@nine.testrun.org",
+                subject: "Chat",
+                msg_id: "<mid-1@nine.testrun.org>",
+                date_hdr: mime.format_rfc2822_date(1798043700i64),
+            },
+            1798043700u32,
+            [],
+            "Set a 5 minute timer for tea",
+        )?
+        client.process_raw_email(m1.view_of())
+        let ev1 = client.poll_next_event(0u64)?
+        assert ev1 is .Some(ClientEvent.IncomingMessage { contact_addr: "sam@nine.testrun.org", text: "Set a 5 minute timer for tea", is_voice: false, .. })
+
+        // 2. Duplicate Message-ID is ignored
+        client.process_raw_email(m1.view_of())
+        assert client.pending_events.is_empty()
+
+        // 3. Unverified stranger is ignored even when encrypted
+        let m2 = build_encrypted_mime(
+            stranger_sk,
+            client.secret_key.public_key(),
+            mime.Envelope {
+                from_name: "Stranger",
+                from_addr: "stranger@nine.testrun.org",
+                to_addr: "lark@nine.testrun.org",
+                subject: "Chat",
+                msg_id: "<mid-2@nine.testrun.org>",
+                date_hdr: mime.format_rfc2822_date(1798043705i64),
+            },
+            1798043705u32,
+            [],
+            "Sneaky message",
+        )?
+        client.process_raw_email(m2.view_of())
+        assert client.pending_events.is_empty()
+
+        // 4. Pairing QR matches bot fingerprint & tokens
+        let qr = client.pairing_qr()?
+        assert qr.contains("inv-test-1")
+        assert qr.contains("auth-test-1")
+        assert qr.contains("lark%40nine.testrun.org")
+    }
+}

@@ -1,0 +1,9 @@
+/// `imap`: pure-Blood IMAP4rev1 + IDLE client over implicit TLS (port 993).
+Package {
+    name: "imap"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

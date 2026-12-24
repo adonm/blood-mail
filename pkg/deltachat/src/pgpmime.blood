@@ -1,0 +1,63 @@
+/// PGP/MIME (`multipart/encrypted`) email construction and Message-ID generation for Delta Chat.
+namespace deltachat
+
+/// Generates a random RFC 5322 `Message-ID` like `<Mr.abcdef...@nine.testrun.org>`.
+pub fn new_message_id(domain: str) -> str needs { std.sys.Random } {
+    let rnd_fallback: Vec<u8> = [0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x42u8]
+    let rnd = (try std.sys.Random.bytes(12u64)).ok() ?? rnd_fallback
+    mime.format_message_id(rnd.view_of(), domain)
+}
+
+/// Builds an encrypted+signed PGP/MIME (`multipart/encrypted`) Delta Chat email with protected inner headers.
+pub fn build_encrypted_mime(
+    signer: openpgp.PgpSecretKey,
+    recipient: openpgp.PgpPublicKey,
+    env: mime.Envelope,
+    unix_s: u32,
+    extra_inner_headers: [(str, str)],
+    body_text: str,
+) -> Vec<u8> needs { std.sys.Random } fails { openpgp.PgpError } {
+    let inner = std.bytes.Bytes.new()
+    inner.push_str("Content-Type: text/plain; charset=utf-8; protected-headers=\"v1\"\r\n")
+    inner.push_str("From: \"${env.from_name}\" <${env.from_addr}>\r\n")
+    inner.push_str("To: <${env.to_addr}>\r\n")
+    inner.push_str("Date: ${env.date_hdr}\r\n")
+    inner.push_str("Message-ID: ${env.msg_id}\r\n")
+    inner.push_str("Subject: ${env.subject}\r\n")
+    inner.push_str("Chat-Version: 1.0\r\n")
+    inner.push_str("Autocrypt: ${mime.format_autocrypt(env.from_addr, signer.raw_public_bytes.view_of())}\r\n")
+    for i in 0u64..extra_inner_headers.len() {
+        let (k, v) = extra_inner_headers[i]
+        inner.push_str("${k}: ${v}\r\n")
+    }
+    inner.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n")
+    inner.push_str(body_text)
+    inner.push_str("\r\n")
+
+    let recips: Vec<openpgp.PgpPublicKey> = [recipient.clone()]
+    let pgp_bin = openpgp.pgp_encrypt_and_sign(signer, recips.view_of(), inner.view_of(), unix_s, true)?
+    let pgp_armored = openpgp.pgp_armor_encode("PGP MESSAGE", pgp_bin.view_of())
+
+    let rnd_fb: Vec<u8> = [0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8]
+    let rnd = (try std.sys.Random.bytes(12u64)).ok() ?? rnd_fb
+    let boundary = "dc_${std.enc.hex_str(rnd.view_of())}"
+
+    let outer = std.bytes.Bytes.with_capacity(pgp_armored.len() + 512u64)
+    outer.push_str("MIME-Version: 1.0\r\n")
+    outer.push_str("From: <${env.from_addr}>\r\n")
+    outer.push_str("To: <${env.to_addr}>\r\n")
+    outer.push_str("Date: ${env.date_hdr}\r\n")
+    outer.push_str("Message-ID: ${env.msg_id}\r\n")
+    outer.push_str("Subject: [...]\r\n")
+    outer.push_str("Chat-Version: 1.0\r\n")
+    outer.push_str("Autocrypt: ${mime.format_autocrypt(env.from_addr, signer.raw_public_bytes.view_of())}\r\n")
+    outer.push_str("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"${boundary}\"\r\n\r\n")
+    outer.push_str("--${boundary}\r\n")
+    outer.push_str("Content-Type: application/pgp-encrypted\r\n\r\n")
+    outer.push_str("Version: 1\r\n\r\n")
+    outer.push_str("--${boundary}\r\n")
+    outer.push_str("Content-Type: application/octet-stream\r\n\r\n")
+    outer.push_str(pgp_armored)
+    outer.push_str("\r\n--${boundary}--\r\n")
+    std.bytes.Bytes.into_vec(move outer)
+}

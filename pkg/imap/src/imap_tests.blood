@@ -1,0 +1,13 @@
+namespace imap
+
+test "imap: parse SELECT metadata and literal length" {
+    let mb = Mailbox { exists: 0u64, uidvalidity: 0u64, uidnext: 0u64 }
+    parse_select_line("* 3 EXISTS", mut mb)
+    parse_select_line("* OK [UIDVALIDITY 1798043685] UIDs valid", mut mb)
+    parse_select_line("* OK [UIDNEXT 42] Predicted next UID", mut mb)
+    assert mb.exists == 3u64
+    assert mb.uidvalidity == 1798043685u64
+    assert mb.uidnext == 42u64
+    assert parse_literal_len("* 1 FETCH (UID 17 BODY[] {1234}") == .Some(1234u64)
+    assert parse_literal_len("* 1 FETCH (UID 17 BODY[] {1234})") == .None
+}

@@ -1,0 +1,80 @@
+/// Pure-Blood Chatmail account onboarding (`dcaccount:<relay>` -> `POST https://<relay>/new`).
+namespace deltachat
+
+/// Provisioned Chatmail account credentials.
+@derive(std.Eq, std.Show)
+pub struct ChatmailCredentials {
+    pub email: str,
+    pub password: str,
+    pub imap_host: str,
+    pub imap_port: u16,
+    pub smtp_host: str,
+    pub smtp_port: u16,
+}
+
+/// Parses `{"email": "...", "password": "..."}` returned by Chatmail `/new`.
+pub fn parse_chatmail_new_json(body: str, relay_host: str) -> ChatmailCredentials fails { mail_tls.NetError } {
+    let val = match (try std.json.Value.parse(body)) {
+        .Ok(v) => v,
+        .Err(_) => fail mail_tls.NetError { msg: "invalid JSON from Chatmail /new" },
+    }
+    let email = match val.get_view("email") {
+        .Some(v) => std.text.lower((v.as_str() ?? "").trim()),
+        .None => "",
+    }
+    let password = match val.get_view("password") {
+        .Some(v) => (v.as_str() ?? "").trim(),
+        .None => "",
+    }
+    if email.is_empty() || password.is_empty() {
+        fail mail_tls.NetError { msg: "Chatmail /new JSON missing email or password" }
+    }
+    ChatmailCredentials {
+        email,
+        password,
+        imap_host: relay_host.clone(),
+        imap_port: 993u16,
+        smtp_host: relay_host.clone(),
+        smtp_port: 465u16,
+    }
+}
+
+/// Provisions a new Chatmail account via `POST https://<relay_host>/new` over `mail_tls.TlsConn`.
+pub fn chatmail_provision(
+    relay_host: str,
+    timeout_ms: u64 = 20_000u64,
+) -> ChatmailCredentials
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { mail_tls.NetError } {
+    let host = relay_host.trim()
+    let clean_host = if host.starts_with("dcaccount:") {
+        let tail: view str = host[10u64..host.len()]
+        tail.to_owned()
+    } else {
+        host
+    }
+    let conn = mail_tls.TlsConn.connect(clean_host, 443u16, timeout_ms)?
+    defer mail_tls.TlsConn.close(move conn)
+
+    let req = "POST /new HTTP/1.1\r\nHost: ${clean_host}\r\nUser-Agent: blood-deltachat/0.1\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let req_bytes = std.bytes.of_str(req)
+    conn.write_all(req_bytes.view_of(), timeout_ms)?
+
+    let raw_resp = conn.read_to_eof(timeout_ms)
+    let resp_str = match (try std.text.from_utf8(raw_resp)) {
+        .Ok(s) => s,
+        .Err(_) => fail mail_tls.NetError { msg: "non-UTF8 HTTP response from ${clean_host}/new" },
+    }
+    let (hdrs, body) = match (try std.text.split_once(resp_str, "\r\n\r\n")) {
+        .Ok(p) => (p.before, p.after),
+        .Err(_) => fail mail_tls.NetError { msg: "malformed HTTP response from ${clean_host}/new" },
+    }
+    let first_line = match (try std.text.split_once(hdrs, "\r\n")) {
+        .Ok(p) => p.before,
+        .Err(_) => hdrs,
+    }
+    if !first_line.contains(" 200 ") && !first_line.contains(" 201 ") {
+        fail mail_tls.NetError { msg: "Chatmail /new failed (${first_line}): ${body.trim()}" }
+    }
+    parse_chatmail_new_json(body.trim(), clean_host)?
+}

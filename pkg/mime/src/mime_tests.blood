@@ -1,0 +1,41 @@
+namespace mime
+
+test "mime: RFC 5322 headers, RFC 2047, quoted-printable, Autocrypt, UTC date, and cleartext round-trip" {
+    assert extract_email("\"Alice\" <Alice@Example.ORG>") == "alice@example.org"
+    assert extract_display_name("\"=?UTF-8?B?QWxpY2UgU21pdGg=?=\" <alice@example.org>") == "Alice Smith"
+    assert decode_rfc2047("=?utf-8?Q?Hello_World=21?=") == "Hello World!"
+
+    let qp = std.bytes.of_str("Hello=20World=\r\n=21")
+    let qp_dec = std.text.from_utf8(decode_quoted_printable(qp.view_of()))?
+    assert qp_dec == "Hello World!"
+
+    let key_bytes: Vec<u8> = [0x99u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]
+    let ac_hdr = format_autocrypt("alice@example.org", key_bytes.view_of())
+    let .Some(ac) = parse_autocrypt(ac_hdr) else { assert false; return }
+    assert ac.addr == "alice@example.org"
+    assert ac.prefer_encrypt == "mutual"
+    assert ac.keydata == key_bytes
+
+    let date_hdr = format_rfc2822_date(1798043685i64)
+    assert date_hdr.ends_with("+0000")
+    let rnd: Vec<u8> = [0xabu8, 0xcdu8]
+    assert format_message_id(rnd.view_of(), "example.org") == "<Mr.abcd@example.org>"
+
+    let raw = build_cleartext(
+        Envelope {
+            from_name: "Lark",
+            from_addr: "lark@example.org",
+            to_addr: "bob@example.org",
+            subject: "Greeting",
+            msg_id: "<Mr.abcd@example.org>",
+            date_hdr,
+        },
+        key_bytes.view_of(),
+        [("X-Custom", "ok")],
+        "Hello from pure-Blood mime!",
+    )
+    let parsed = parse(raw.view_of())
+    assert extract_email(get_header(parsed.headers.view_of(), "From") ?? "") == "lark@example.org"
+    assert get_header(parsed.headers.view_of(), "X-Custom") == .Some("ok")
+    assert parsed.text_body.trim() == "Hello from pure-Blood mime!"
+}

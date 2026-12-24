@@ -1,0 +1,11 @@
+/// `mail_tls`: pure-Blood non-blocking TLS 1.3 client stream with buffered line/exact reads
+/// and `std.sys.Poll` deadlines for mail transport protocols (IMAP, SMTP, Chatmail).
+Package {
+    name: "mail_tls"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

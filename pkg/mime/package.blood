@@ -1,0 +1,8 @@
+/// `mime`: pure-Blood RFC 5322, RFC 2047, Quoted-Printable, multipart MIME,
+/// Autocrypt header codec, and UTC RFC 2822 date formatter.
+/// Zero `unsafe`, zero FFI, zero runtime dependencies, `caps: []`.
+Package {
+    name: "mime"
+    version: "0.1.0"
+    caps: []
+}

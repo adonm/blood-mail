@@ -1,0 +1,685 @@
+/// Pure-Blood `bsqlite` persistent store for Delta Chat accounts, OpenPGP keys,
+/// verified contacts, SecureJoin invite tokens, IMAP UID watermarks, and legacy `dc.db` migration.
+namespace deltachat
+
+/// Store persistence or migration error.
+@derive(std.Eq, std.Show)
+pub struct StoreError {
+    pub msg: str,
+}
+
+/// Persisted account record (credentials + OpenPGP keypair + IMAP watermark).
+pub struct AccountRecord {
+    pub addr: str,
+    pub imap_host: str,
+    pub imap_port: u16,
+    pub imap_user: str,
+    pub imap_pass: str,
+    pub smtp_host: str,
+    pub smtp_port: u16,
+    pub smtp_user: str,
+    pub smtp_pass: str,
+    pub display_name: str,
+    pub is_bot: bool,
+    pub priv_key: Vec<u8>,
+    pub pub_key: Vec<u8>,
+    pub fingerprint: str,
+    pub last_uid: u64,
+    pub uidvalidity: u64,
+}
+
+/// Active SecureJoin QR invite token pair (`&i=<invitenumber>&s=<auth>`).
+@derive(std.Eq, std.Show)
+pub struct InviteTokenPair {
+    pub invitenumber: str,
+    pub auth: str,
+}
+
+/// Persisted Delta Chat contact record (including verified status and Autocrypt public key).
+pub struct ContactRecord {
+    pub id: i64,
+    pub addr: str,
+    pub display_name: str,
+    pub authname: str,
+    pub fingerprint: str,
+    pub pub_key: Vec<u8>,
+    pub verified: bool,
+    pub blocked: bool,
+    pub is_bot: bool,
+}
+
+/// Owned pure-Blood `bsqlite` handle for `blood_dc.db`.
+pub linear struct DcStore {
+    pub path: str,
+    priv db: bsqlite.Database,
+}
+
+priv const DC_SCHEMA: [str; 4] = [
+    "CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY CHECK (id = 1), addr TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_user TEXT NOT NULL, imap_pass TEXT NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_user TEXT NOT NULL, smtp_pass TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT 'Lark', is_bot INTEGER NOT NULL DEFAULT 1, priv_key BLOB NOT NULL, pub_key BLOB NOT NULL, fingerprint TEXT NOT NULL, last_uid INTEGER NOT NULL DEFAULT 0, uidvalidity INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS invite_tokens (invitenumber TEXT PRIMARY KEY, auth TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, addr TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', authname TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', pub_key BLOB NOT NULL DEFAULT X'', verified INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, is_bot INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS processed_mids (rfc724_mid TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL DEFAULT 0)",
+]
+
+priv fn st_err(e: bsqlite.Error, ctx: str) -> StoreError {
+    StoreError { msg: "${ctx}: ${std.text.show(e)}" }
+}
+
+priv fn v_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn v_blob(b: [u8]) -> bsqlite.OwnedVal {
+    let buf = std.bytes.Bytes.with_capacity(b.len())
+    buf.push_bytes(b)
+    bsqlite.OwnedVal.Blob(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    match row.vals[idx] {
+        .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        .Int(n) => {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            s
+        }
+        _ => "",
+    }
+}
+
+priv fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0i64 }
+    match row.vals[idx] {
+        .Int(n) => n,
+        _ => 0i64,
+    }
+}
+
+priv fn row_blob(row: bsqlite.OutRow, idx: u64) -> Vec<u8> {
+    if idx >= row.vals.len() { return [] }
+    match row.vals[idx] {
+        .Blob(b) => b.clone(),
+        .Text(b) => b.clone(),
+        _ => [],
+    }
+}
+
+priv fn init_dc_schema(mut db: bsqlite.Database, is_file: bool) needs { std.sys.Fs } fails { StoreError } {
+    if is_file {
+        let _ = match (try db.exec("PRAGMA journal_mode = WAL")) {
+            .Ok(_) => (),
+            .Err(e) => fail st_err(e, "PRAGMA journal_mode"),
+        }
+        let _ = match (try db.exec("PRAGMA synchronous = NORMAL")) {
+            .Ok(_) => (),
+            .Err(e) => fail st_err(e, "PRAGMA synchronous"),
+        }
+        let _ = match (try db.exec("PRAGMA busy_timeout = 5000")) {
+            .Ok(_) => (),
+            .Err(e) => fail st_err(e, "PRAGMA busy_timeout"),
+        }
+    }
+    for stmt in DC_SCHEMA {
+        match (try db.exec(stmt)) {
+            .Ok(_) => (),
+            .Err(e) => fail st_err(e, "schema"),
+        }
+    }
+}
+
+/// Opens (or creates) a file-backed `DcStore`.
+pub fn DcStore.open(path: str) -> DcStore needs { std.sys.Fs } fails { StoreError } {
+    let db = match (try bsqlite.Database.open_rw(path)) {
+        .Ok(d) => move d,
+        .Err(e) => fail st_err(e, "open_rw ${path}"),
+    }
+    match (try init_dc_schema(mut db, true)) {
+        .Ok(_) => DcStore { path: path.clone(), db: move db },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+}
+
+/// Opens an in-memory `DcStore` (for unit tests).
+pub fn DcStore.open_memory() -> DcStore needs { std.sys.Fs } fails { StoreError } {
+    let db = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(d) => move d,
+        .Err(e) => fail st_err(e, "open_memory_rw"),
+    }
+    match (try init_dc_schema(mut db, false)) {
+        .Ok(_) => DcStore { path: ":memory:", db: move db },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+}
+
+/// Closes `DcStore`, checkpointing WAL when file-backed.
+pub fn DcStore.close(move store: DcStore) needs { std.sys.Fs } {
+    let DcStore { path, db } = move store
+    if path != ":memory:" {
+        if (try db.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(_) { () }
+    }
+    bsqlite.Database.close(move db)
+}
+
+/// Loads the configured account record (if any).
+pub fn DcStore.get_account(mut store: DcStore) -> Option<AccountRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = match (try store.db.query("SELECT addr, imap_host, imap_port, imap_user, imap_pass, smtp_host, smtp_port, smtp_user, smtp_pass, display_name, is_bot, priv_key, pub_key, fingerprint, last_uid, uidvalidity FROM account WHERE id = 1")) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "get_account"),
+    }
+    if rs.rows.is_empty() { return .None }
+    let r = rs.rows[0]
+    .Some(AccountRecord {
+        addr: row_str(r, 0u64),
+        imap_host: row_str(r, 1u64),
+        imap_port: row_i64(r, 2u64).to_u16(),
+        imap_user: row_str(r, 3u64),
+        imap_pass: row_str(r, 4u64),
+        smtp_host: row_str(r, 5u64),
+        smtp_port: row_i64(r, 6u64).to_u16(),
+        smtp_user: row_str(r, 7u64),
+        smtp_pass: row_str(r, 8u64),
+        display_name: row_str(r, 9u64),
+        is_bot: row_i64(r, 10u64) != 0i64,
+        priv_key: row_blob(r, 11u64),
+        pub_key: row_blob(r, 12u64),
+        fingerprint: row_str(r, 13u64),
+        last_uid: row_i64(r, 14u64).to_u64(),
+        uidvalidity: row_i64(r, 15u64).to_u64(),
+    })
+}
+
+/// Inserts or replaces the single account record.
+pub fn DcStore.save_account(mut store: DcStore, acc: AccountRecord) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(std.text.lower(acc.addr.trim())),
+        v_text(acc.imap_host),
+        bsqlite.OwnedVal.Int(acc.imap_port.to_i64()),
+        v_text(acc.imap_user),
+        v_text(acc.imap_pass),
+        v_text(acc.smtp_host),
+        bsqlite.OwnedVal.Int(acc.smtp_port.to_i64()),
+        v_text(acc.smtp_user),
+        v_text(acc.smtp_pass),
+        v_text(acc.display_name),
+        bsqlite.OwnedVal.Int(if acc.is_bot { 1i64 } else { 0i64 }),
+        v_blob(acc.priv_key.view_of()),
+        v_blob(acc.pub_key.view_of()),
+        v_text(std.text.upper(acc.fingerprint)),
+        bsqlite.OwnedVal.Int(acc.last_uid.to_i64()),
+        bsqlite.OwnedVal.Int(acc.uidvalidity.to_i64()),
+    ]
+    match (try store.db.exec_params(
+        "INSERT OR REPLACE INTO account (id, addr, imap_host, imap_port, imap_user, imap_pass, smtp_host, smtp_port, smtp_user, smtp_pass, display_name, is_bot, priv_key, pub_key, fingerprint, last_uid, uidvalidity) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail st_err(e, "save_account"),
+    }
+}
+
+/// Updates the IMAP `last_uid` and `uidvalidity` watermark.
+pub fn DcStore.update_imap_watermark(
+    mut store: DcStore,
+    last_uid: u64,
+    uidvalidity: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(last_uid.to_i64()),
+        bsqlite.OwnedVal.Int(uidvalidity.to_i64()),
+    ]
+    match (try store.db.exec_params("UPDATE account SET last_uid = ?, uidvalidity = ? WHERE id = 1", params.view_of())) {
+        .Ok(_) => (),
+        .Err(e) => fail st_err(e, "update_imap_watermark"),
+    }
+}
+
+/// Persists a SecureJoin `(invitenumber, auth)` token pair.
+pub fn DcStore.save_invite_tokens(
+    mut store: DcStore,
+    invitenumber: str,
+    auth: str,
+    created_at: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(invitenumber),
+        v_text(auth),
+        bsqlite.OwnedVal.Int(created_at),
+    ]
+    match (try store.db.exec_params(
+        "INSERT OR REPLACE INTO invite_tokens (invitenumber, auth, created_at) VALUES (?, ?, ?)",
+        params.view_of(),
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail st_err(e, "save_invite_tokens"),
+    }
+}
+
+/// Returns the latest active SecureJoin invite token pair (if any).
+pub fn DcStore.get_latest_invite_tokens(mut store: DcStore) -> Option<InviteTokenPair> needs { std.sys.Fs } fails { StoreError } {
+    let rs = match (try store.db.query("SELECT invitenumber, auth FROM invite_tokens ORDER BY created_at DESC LIMIT 1")) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "get_latest_invite_tokens"),
+    }
+    if rs.rows.is_empty() { return .None }
+    .Some(InviteTokenPair {
+        invitenumber: row_str(rs.rows[0], 0u64),
+        auth: row_str(rs.rows[0], 1u64),
+    })
+}
+
+/// Returns `true` if `invitenumber` matches any saved SecureJoin invite token.
+pub fn DcStore.has_invitenumber(mut store: DcStore, invitenumber: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(invitenumber)]
+    match (try store.db.query_params("SELECT 1 FROM invite_tokens WHERE invitenumber = ? LIMIT 1", params.view_of())) {
+        .Ok(rs) => !rs.rows.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+/// Returns `true` if `auth` matches any saved SecureJoin auth token.
+pub fn DcStore.has_auth_token(mut store: DcStore, auth: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(auth)]
+    match (try store.db.query_params("SELECT 1 FROM invite_tokens WHERE auth = ? LIMIT 1", params.view_of())) {
+        .Ok(rs) => !rs.rows.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+priv fn contact_from_row(r: bsqlite.OutRow) -> ContactRecord {
+    ContactRecord {
+        id: row_i64(r, 0u64),
+        addr: row_str(r, 1u64),
+        display_name: row_str(r, 2u64),
+        authname: row_str(r, 3u64),
+        fingerprint: row_str(r, 4u64),
+        pub_key: row_blob(r, 5u64),
+        verified: row_i64(r, 6u64) != 0i64,
+        blocked: row_i64(r, 7u64) != 0i64,
+        is_bot: row_i64(r, 8u64) != 0i64,
+    }
+}
+
+/// Looks up a contact by lowercased email address.
+pub fn DcStore.get_contact_by_addr(mut store: DcStore, addr: str) -> Option<ContactRecord> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(std.text.lower(addr.trim()))]
+    let rs = match (try store.db.query_params(
+        "SELECT id, addr, display_name, authname, fingerprint, pub_key, verified, blocked, is_bot FROM contacts WHERE addr = ?",
+        params.view_of(),
+    )) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "get_contact_by_addr"),
+    }
+    if rs.rows.is_empty() { return .None }
+    .Some(contact_from_row(rs.rows[0]))
+}
+
+/// Looks up a contact by integer ID.
+pub fn DcStore.get_contact_by_id(mut store: DcStore, id: i64) -> Option<ContactRecord> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rs = match (try store.db.query_params(
+        "SELECT id, addr, display_name, authname, fingerprint, pub_key, verified, blocked, is_bot FROM contacts WHERE id = ?",
+        params.view_of(),
+    )) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "get_contact_by_id"),
+    }
+    if rs.rows.is_empty() { return .None }
+    .Some(contact_from_row(rs.rows[0]))
+}
+
+/// Parameters for inserting or updating a contact record.
+pub struct ContactUpsert {
+    pub addr: str,
+    pub display_name: str = "",
+    pub authname: str = "",
+    pub fingerprint: str = "",
+    pub pub_key: Vec<u8> = [],
+    pub verified: bool = false,
+    pub is_bot: bool = false,
+    pub now_s: i64 = 0i64,
+}
+
+/// Inserts or updates a contact (preserving verified status once verified), returning the saved record.
+pub fn DcStore.upsert_contact(
+    mut store: DcStore,
+    up: ContactUpsert,
+) -> ContactRecord needs { std.sys.Fs } fails { StoreError } {
+    let norm = std.text.lower(up.addr.trim())
+    let existing = store.get_contact_by_addr(norm)?
+    match existing {
+        .Some(prev) => {
+            let next_disp = if !up.display_name.trim().is_empty() { up.display_name.trim() } else { prev.display_name }
+            let next_auth = if !up.authname.trim().is_empty() { up.authname.trim() } else { prev.authname }
+            let next_fpr = if !up.fingerprint.trim().is_empty() { std.text.upper(up.fingerprint.trim()) } else { prev.fingerprint }
+            let next_pk = if !up.pub_key.is_empty() {
+                up.pub_key.clone()
+            } else {
+                prev.pub_key
+            }
+            let next_ver = prev.verified || up.verified
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(next_disp),
+                v_text(next_auth),
+                v_text(next_fpr),
+                v_blob(next_pk.view_of()),
+                bsqlite.OwnedVal.Int(if next_ver { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(if up.is_bot { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(prev.id),
+            ]
+            match (try store.db.exec_params(
+                "UPDATE contacts SET display_name = ?, authname = ?, fingerprint = ?, pub_key = ?, verified = ?, is_bot = ? WHERE id = ?",
+                params.view_of(),
+            )) {
+                .Ok(_) => (),
+                .Err(e) => fail st_err(e, "update_contact"),
+            }
+            ContactRecord {
+                id: prev.id,
+                addr: norm,
+                display_name: next_disp,
+                authname: next_auth,
+                fingerprint: next_fpr,
+                pub_key: next_pk,
+                verified: next_ver,
+                blocked: prev.blocked,
+                is_bot: up.is_bot,
+            }
+        }
+        .None => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(norm),
+                v_text(up.display_name.trim()),
+                v_text(up.authname.trim()),
+                v_text(std.text.upper(up.fingerprint.trim())),
+                v_blob(up.pub_key.view_of()),
+                bsqlite.OwnedVal.Int(if up.verified { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(0i64),
+                bsqlite.OwnedVal.Int(if up.is_bot { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(up.now_s),
+            ]
+            match (try store.db.exec_params(
+                "INSERT INTO contacts (addr, display_name, authname, fingerprint, pub_key, verified, blocked, is_bot, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+            )) {
+                .Ok(_) => (),
+                .Err(e) => fail st_err(e, "insert_contact"),
+            }
+            let .Some(saved) = store.get_contact_by_addr(norm)? else {
+                fail StoreError { msg: "failed to reload inserted contact" }
+            }
+            saved
+        }
+    }
+}
+
+/// Lists all verified, non-blocked, non-bot contacts (excluding `self_addr`).
+pub fn DcStore.list_verified_contacts(
+    mut store: DcStore,
+    self_addr: str,
+) -> Vec<ContactRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = match (try store.db.query(
+        "SELECT id, addr, display_name, authname, fingerprint, pub_key, verified, blocked, is_bot FROM contacts WHERE verified = 1 AND blocked = 0 AND is_bot = 0 ORDER BY LOWER(CASE WHEN display_name != '' THEN display_name WHEN authname != '' THEN authname ELSE addr END)",
+    )) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "list_verified_contacts"),
+    }
+    let self_norm = std.text.lower(self_addr.trim())
+    let out: Vec<ContactRecord> = []
+    for r in rs.rows {
+        let c = contact_from_row(r)
+        if !self_norm.is_empty() && std.text.lower(c.addr) == self_norm { continue }
+        out.push(c)
+    }
+    out
+}
+
+/// Deletes a contact by ID and returns its email address if it existed.
+pub fn DcStore.delete_contact(mut store: DcStore, id: i64) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let existing = store.get_contact_by_id(id)?
+    let .Some(c) = existing else { return .None }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    match (try store.db.exec_params("DELETE FROM contacts WHERE id = ?", params.view_of())) {
+        .Ok(_) => .Some(c.addr),
+        .Err(e) => fail st_err(e, "delete_contact"),
+    }
+}
+
+/// Records `rfc724_mid` if not already seen; returns `true` if this is the first time seeing it.
+pub fn DcStore.mark_mid_if_new(mut store: DcStore, mid: str, ts_ms: i64) -> bool needs { std.sys.Fs } {
+    let norm = mid.trim()
+    if norm.is_empty() { return true }
+    let p_chk: Vec<bsqlite.OwnedVal> = [v_text(norm)]
+    if (try store.db.query_params("SELECT 1 FROM processed_mids WHERE rfc724_mid = ? LIMIT 1", p_chk.view_of())) is .Ok(rs) {
+        if !rs.rows.is_empty() { return false }
+    }
+    let p_ins: Vec<bsqlite.OwnedVal> = [v_text(norm), bsqlite.OwnedVal.Int(ts_ms)]
+    if (try store.db.exec_params("INSERT OR IGNORE INTO processed_mids (rfc724_mid, ts_ms) VALUES (?, ?)", p_ins.view_of())) is .Err(_) { () }
+    true
+}
+
+// ---- Legacy `deltachat-rpc-server` `dc.db` migration ------------------------
+
+priv fn extract_transport_creds(
+    addr: str,
+    configured_json: str,
+    entered_json: str,
+) -> (str, u16, str, str, str, u16, str, str) {
+    let domain = match (try std.text.split_once(addr, "@")) {
+        .Ok(p) => p.after,
+        .Err(_) => "nine.testrun.org",
+    }
+    let imap_host = domain.clone()
+    let imap_port: u16 = 993u16
+    let imap_user = addr.clone()
+    let imap_pass: str = ""
+    let smtp_host = domain.clone()
+    let smtp_port: u16 = 465u16
+    let smtp_user = addr.clone()
+    let smtp_pass: str = ""
+
+    if (try std.json.Value.parse(configured_json)) is .Ok(root) {
+        if root.get_view("imap_password") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            imap_pass = s
+        }
+        if root.get_view("smtp_password") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            smtp_pass = s
+        }
+        if root.get_view("imap_user") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            imap_user = s
+        }
+        if root.get_view("smtp_user") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            smtp_user = s
+        }
+        if root.get_view("imap") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
+            if arr.at_view(0u64) is .Some(item) {
+                if item.get_view("user") is .Some(u) && u.as_str() is .Some(s) && !s.is_empty() {
+                    imap_user = s
+                }
+                if item.get_view("connection") is .Some(conn) {
+                    if conn.get_view("host") is .Some(h) && h.as_str() is .Some(s) && !s.is_empty() {
+                        imap_host = s
+                    }
+                    if conn.get_view("port") is .Some(p) && p.as_u64() is .Some(n) && n > 0u64 {
+                        imap_port = n.to_u16()
+                    }
+                }
+            }
+        }
+        if root.get_view("smtp") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
+            if arr.at_view(0u64) is .Some(item) {
+                if item.get_view("user") is .Some(u) && u.as_str() is .Some(s) && !s.is_empty() {
+                    smtp_user = s
+                }
+                if item.get_view("connection") is .Some(conn) {
+                    if conn.get_view("host") is .Some(h) && h.as_str() is .Some(s) && !s.is_empty() {
+                        smtp_host = s
+                    }
+                    if conn.get_view("port") is .Some(p) && p.as_u64() is .Some(n) && n > 0u64 {
+                        smtp_port = n.to_u16()
+                    }
+                }
+            }
+        }
+    }
+    if imap_pass.is_empty() {
+        if (try std.json.Value.parse(entered_json)) is .Ok(root) {
+            if root.get_view("imap") is .Some(im) && im.get_view("password") is .Some(pw) && pw.as_str() is .Some(s) {
+                imap_pass = s
+            }
+        }
+    }
+    if smtp_pass.is_empty() { smtp_pass = imap_pass.clone() }
+    (imap_host, imap_port, imap_user, imap_pass, smtp_host, smtp_port, smtp_user, smtp_pass)
+}
+
+/// Imports account credentials, OpenPGP v4 keypair, SecureJoin tokens, and verified contacts
+/// from a legacy `deltachat-rpc-server` `dc.db` file (read-only). Returns `true` if migrated.
+pub fn DcStore.migrate_from_legacy_dc_db(
+    mut store: DcStore,
+    legacy_dc_db_path: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !(try std.sys.Fs.exists(legacy_dc_db_path)).ok().unwrap_or(false) {
+        return false
+    }
+    let legacy = match (try bsqlite.Database.open(legacy_dc_db_path)) {
+        .Ok(d) => move d,
+        .Err(e) => fail st_err(e, "open legacy dc.db"),
+    }
+    defer bsqlite.Database.close(move legacy)
+
+    let tr_rs = match (try legacy.query("SELECT addr, entered_param, configured_param FROM transports ORDER BY id ASC LIMIT 1")) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "legacy transports"),
+    }
+    if tr_rs.rows.is_empty() { return false }
+    let addr = std.text.lower(row_str(tr_rs.rows[0], 0u64).trim())
+    let entered = row_str(tr_rs.rows[0], 1u64)
+    let configured = row_str(tr_rs.rows[0], 2u64)
+    if addr.is_empty() { return false }
+
+    let (imap_host, imap_port, imap_user, imap_pass, smtp_host, smtp_port, smtp_user, smtp_pass) =
+        extract_transport_creds(addr, configured, entered)
+    if imap_pass.is_empty() { return false }
+
+    let kp_rs = match (try legacy.query("SELECT private_key, public_key FROM keypairs ORDER BY is_default DESC, id ASC LIMIT 1")) {
+        .Ok(r) => r,
+        .Err(e) => fail st_err(e, "legacy keypairs"),
+    }
+    if kp_rs.rows.is_empty() { return false }
+    let priv_raw = row_blob(kp_rs.rows[0], 0u64)
+    let pub_raw = row_blob(kp_rs.rows[0], 1u64)
+    let sk = match (try openpgp.pgp_parse_secret_key(priv_raw.view_of())) {
+        .Ok(k) => k,
+        .Err(e) => fail StoreError { msg: "legacy secret key parse failed: ${e.msg}" },
+    }
+    let pub_bytes = if !pub_raw.is_empty() { pub_raw } else { sk.raw_public_bytes.clone() }
+    let fpr_hex = openpgp.pgp_fingerprint_hex(sk.primary_fpr)
+
+    let display_name = "Lark"
+    if (try legacy.query("SELECT value FROM config WHERE keyname = 'displayname' LIMIT 1")) is .Ok(cfg_rs) {
+        if !cfg_rs.rows.is_empty() {
+            let dn = row_str(cfg_rs.rows[0], 0u64).trim()
+            if !dn.is_empty() { display_name = dn }
+        }
+    }
+
+    store.save_account(AccountRecord {
+        addr: addr.clone(),
+        imap_host,
+        imap_port,
+        imap_user,
+        imap_pass,
+        smtp_host,
+        smtp_port,
+        smtp_user,
+        smtp_pass,
+        display_name,
+        is_bot: true,
+        priv_key: priv_raw,
+        pub_key: pub_bytes,
+        fingerprint: fpr_hex,
+        last_uid: 0u64,
+        uidvalidity: 0u64,
+    })?
+
+    // Migrate SecureJoin invite tokens (namespc 100 = invitenumber, 110 = auth) so existing QR stays valid.
+    let inv_opt: Option<str> = .None
+    let auth_opt: Option<str> = .None
+    if (try legacy.query("SELECT token FROM tokens WHERE namespc = 100 AND foreign_key = '' ORDER BY timestamp DESC LIMIT 1")) is .Ok(rs) {
+        if !rs.rows.is_empty() { inv_opt = .Some(row_str(rs.rows[0], 0u64)) }
+    }
+    if (try legacy.query("SELECT token FROM tokens WHERE namespc = 110 AND foreign_key = '' ORDER BY timestamp DESC LIMIT 1")) is .Ok(rs) {
+        if !rs.rows.is_empty() { auth_opt = .Some(row_str(rs.rows[0], 0u64)) }
+    }
+    if inv_opt is .Some(inv) && auth_opt is .Some(auth) && !inv.is_empty() && !auth.is_empty() {
+        store.save_invite_tokens(inv, auth, 1i64)?
+    }
+
+    // Migrate any verified human contacts (id > 9) along with their OpenPGP public keys.
+    if (try legacy.query("SELECT addr, name, authname, fingerprint, is_bot, blocked FROM contacts WHERE id > 9 AND addr != ''")) is .Ok(crs) {
+        for r in crs.rows {
+            let c_addr = std.text.lower(row_str(r, 0u64).trim())
+            if c_addr.is_empty() || c_addr == addr { continue }
+            let c_name = row_str(r, 1u64)
+            let c_auth = row_str(r, 2u64)
+            let c_fpr = std.text.upper(row_str(r, 3u64).trim())
+            let c_bot = row_i64(r, 4u64) != 0i64
+            let c_blk = row_i64(r, 5u64) != 0i64
+            if c_blk { continue }
+            let pk_bytes: Vec<u8> = []
+            if !c_fpr.is_empty() {
+                let fp_params: Vec<bsqlite.OwnedVal> = [v_text(c_fpr)]
+                if (try legacy.query_params("SELECT public_key FROM public_keys WHERE UPPER(fingerprint) = ? LIMIT 1", fp_params.view_of())) is .Ok(pkrs) {
+                    if !pkrs.rows.is_empty() { pk_bytes = row_blob(pkrs.rows[0], 0u64) }
+                }
+            }
+            if pk_bytes.is_empty() {
+                let ap_params: Vec<bsqlite.OwnedVal> = [v_text(c_addr)]
+                if (try legacy.query_params("SELECT COALESCE(verified_key, public_key), COALESCE(verified_key_fingerprint, public_key_fingerprint) FROM acpeerstates WHERE LOWER(addr) = ? LIMIT 1", ap_params.view_of())) is .Ok(aprs) {
+                    if !aprs.rows.is_empty() {
+                        pk_bytes = row_blob(aprs.rows[0], 0u64)
+                        if c_fpr.is_empty() { c_fpr = std.text.upper(row_str(aprs.rows[0], 1u64).trim()) }
+                    }
+                }
+            }
+            let is_ver = !c_fpr.is_empty() && !pk_bytes.is_empty()
+            if (try store.upsert_contact(ContactUpsert {
+                addr: c_addr,
+                display_name: c_name,
+                authname: c_auth,
+                fingerprint: c_fpr,
+                pub_key: pk_bytes,
+                verified: is_ver,
+                is_bot: c_bot,
+                now_s: 0i64,
+            })) is .Err(_) { () }
+        }
+    }
+    true
+}
+
+/// Searches `accounts_dir` for a legacy `deltachat-rpc-server` `dc.db` (either direct or one subdir deep).
+pub fn find_legacy_dc_db(accounts_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = std.path.join(accounts_dir, "dc.db")
+    if (try std.sys.Fs.exists(direct)).ok().unwrap_or(false) {
+        return .Some(direct)
+    }
+    let entries = match (try std.sys.Fs.list(accounts_dir)) {
+        .Ok(es) => es,
+        .Err(_) => return .None,
+    }
+    for entry in entries {
+        let candidate = std.path.join(std.path.join(accounts_dir, entry.name), "dc.db")
+        if (try std.sys.Fs.exists(candidate)).ok().unwrap_or(false) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}

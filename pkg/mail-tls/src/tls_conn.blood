@@ -1,0 +1,405 @@
+/// Pure-Blood non-blocking TLS 1.3 TCP connection with buffered line/exact reads and poll timeouts.
+namespace mail_tls
+
+/// Error from TLS connection, IMAP, SMTP, or Chatmail network operations.
+@derive(std.Eq, std.Show)
+pub struct NetError {
+    pub msg: str,
+}
+
+priv const TLS_POLL_TOKEN: u64 = 1u64
+
+/// Owned TLS 1.3 client stream with poll-driven timeouts and plaintext read buffer.
+pub linear struct TlsConn {
+    priv stream: Option<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn close_poller_quiet(move p: std.sys.Poller) needs { std.sys.Poll } {
+    if (try std.sys.Poll.close(mut p)) is .Err(_) { () }
+}
+
+priv fn connect_first_addr(
+    addrs: Vec<std.sys.SocketAddr>,
+    host: str,
+    port: u16,
+    conn_timeout: std.os.Timespec,
+) -> std.os.Fd needs { std.sys.Net } fails { NetError } {
+    let last_err: str = "no address connected"
+    for addr in addrs {
+        match (try std.sys.Net.connect(addr, .Some(conn_timeout))) {
+            .Ok(fd) => return move fd
+            .Err(e) => {
+                last_err = e.kind.message()
+            }
+        }
+    }
+    fail NetError { msg: "TCP connect ${host}:${port} failed: ${last_err}" }
+}
+
+/// Dials `host:port` over TCP and completes a TLS 1.3 handshake verified against OS trust roots.
+pub fn TlsConn.connect(
+    host: str,
+    port: u16,
+    timeout_ms: u64 = 15_000u64,
+) -> TlsConn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { NetError } {
+    let hosts = match (try std.sys.Dns.resolve(host)) {
+        .Ok(h) if !h.is_empty() => h,
+        .Ok(_) => fail NetError { msg: "DNS returned no addresses for ${host}" },
+        .Err(e) => fail NetError { msg: "DNS resolve ${host} failed: ${std.text.show(e)}" },
+    }
+    let addrs = match (try std.sys.SocketAddr.from_dns(hosts, port)) {
+        .Ok(a) if !a.is_empty() => a,
+        _ => fail NetError { msg: "invalid resolved address for ${host}:${port}" },
+    }
+    let conn_timeout = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = connect_first_addr(addrs, host, port, conn_timeout)?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        if (try std.sys.Net.close(move fd)) is .Err(_) { () }
+        fail NetError { msg: "set_nonblocking failed: ${e.kind.message()}" }
+    }
+
+    let sname = match (try tls.ServerName.parse(host)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            if (try std.sys.Net.close(move fd)) is .Err(_) { () }
+            fail NetError { msg: "invalid TLS server name: ${host}" }
+        }
+    }
+    let roots = match (try tls.TrustStore.system()) {
+        .Ok(r) => r,
+        .Err(e) => {
+            if (try std.sys.Net.close(move fd)) is .Err(_) { () }
+            fail NetError { msg: "load system TLS roots failed: ${std.text.show(e)}" }
+        }
+    }
+    let seed_vec = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) if v.len() == 32u64 => v,
+        _ => {
+            if (try std.sys.Net.close(move fd)) is .Err(_) { () }
+            fail NetError { msg: "CSPRNG failed for TLS handshake seed" }
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { seed[i] = seed_vec[i] }
+
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            if (try std.sys.Net.close(move fd)) is .Err(_) { () }
+            fail NetError { msg: "poll open failed: ${e.kind.message()}" }
+        }
+    }
+    let wall = std.time.Timestamp { ns: std.time.wall_ns() }
+    let start_ms = now_ms()
+    let cfg = tls.ClientConfig { server_name: sname, roots }
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, wall, start_ms, timeout_ms)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    let registered = false
+    let stream: tls.io.Stream = loop {
+        let cur_ms = now_ms()
+        match (try hs.drive(cur_ms)) {
+            .Ok(tls.io.Drive.Open { stream: st }) => {
+                if registered {
+                    if (try std.sys.Poll.deregister_fd(mut poller, st.borrow_fd())) is .Err(_) { () }
+                }
+                break move st
+            }
+            .Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
+                let want_wr = next_hs.wants_write()
+                let interest = if want_wr {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let reg_res = if !registered {
+                    registered = true
+                    try std.sys.Poll.register_fd(mut poller, next_hs.borrow_fd(), std.sys.Token { raw: TLS_POLL_TOKEN }, interest)
+                } else {
+                    try std.sys.Poll.modify_fd(mut poller, next_hs.borrow_fd(), std.sys.Token { raw: TLS_POLL_TOKEN }, interest)
+                }
+                if reg_res is .Err(e) {
+                    next_hs.close()
+                    close_poller_quiet(move poller)
+                    fail NetError { msg: "TLS handshake poll register failed: ${e.kind.message()}" }
+                }
+                let rem_ms = if start_ms + timeout_ms > cur_ms { start_ms + timeout_ms - cur_ms } else { 1u64 }
+                events.clear()
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ms * 1_000_000u64))) is .Err(_) { () }
+                hs = move next_hs
+            }
+            .Err(err) => {
+                close_poller_quiet(move poller)
+                fail NetError { msg: "TLS 1.3 handshake to ${host}:${port} failed: ${std.text.show(err)}" }
+            }
+        }
+    }
+
+    if (try std.sys.Poll.register_fd(mut poller, stream.borrow_fd(), std.sys.Token { raw: TLS_POLL_TOKEN }, std.sys.Interest.of(.Readable))) is .Err(e) {
+        stream.close()
+        close_poller_quiet(move poller)
+        fail NetError { msg: "TLS stream poll register failed: ${e.kind.message()}" }
+    }
+
+    TlsConn {
+        stream: .Some(move stream),
+        poller: move poller,
+        rx: std.bytes.Bytes.with_capacity(8192u64),
+        rx_pos: 0u64,
+    }
+}
+
+/// Closes the TLS stream and underlying socket/poller cleanly.
+pub fn TlsConn.close(move conn: TlsConn) needs { std.sys.Net, std.sys.Poll } {
+    let TlsConn { stream, poller, .. } = move conn
+    if move stream is .Some(st) {
+        if (try std.sys.Poll.deregister_fd(mut poller, st.borrow_fd())) is .Err(_) { () }
+        st.close()
+    }
+    close_poller_quiet(move poller)
+}
+
+priv fn TlsConn.compact_rx(mut conn: TlsConn) {
+    if conn.rx_pos >= conn.rx.len() {
+        conn.rx.clear()
+        conn.rx_pos = 0u64
+    } else if conn.rx_pos >= 4096u64 {
+        conn.rx.consume(conn.rx_pos)
+        conn.rx_pos = 0u64
+    }
+}
+
+priv fn restore_stream(mut conn: TlsConn, move st: tls.io.Stream) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut conn.stream, .Some(move st))
+    if move prev is .Some(old) {
+        old.close()
+    }
+}
+
+/// Writes all of `data` over TLS and flushes ciphertext to the socket within `timeout_ms`.
+pub fn TlsConn.write_all(
+    mut conn: TlsConn,
+    data: [u8],
+    timeout_ms: u64 = 15_000u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let slot = std.mem.replace(mut conn.stream, .None)
+    let .Some(st) = move slot else { fail NetError { msg: "TLS connection closed" } }
+    let deadline = now_ms() + timeout_ms
+    let pos: u64 = 0u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    while pos < data.len() {
+        let (st2, flow) = st.write(data[pos..data.len()])
+        st = move st2
+        match flow {
+            tls.io.Flow.Moved { n } => { pos += n }
+            tls.io.Flow.Blocked => {
+                let cur = now_ms()
+                if cur >= deadline {
+                    restore_stream(mut conn, move st)
+                    fail NetError { msg: "TLS write timed out" }
+                }
+                if (try std.sys.Poll.modify_fd(
+                    mut conn.poller,
+                    st.borrow_fd(),
+                    std.sys.Token { raw: TLS_POLL_TOKEN },
+                    std.sys.Interest.of(.Readable).with(.Writable),
+                )) is .Err(_) { () }
+                events.clear()
+                if (try std.sys.Poll.wait(mut conn.poller, mut events, .Some((deadline - cur) * 1_000_000u64))) is .Err(_) { () }
+            }
+            tls.io.Flow.Ended => {
+                restore_stream(mut conn, move st)
+                fail NetError { msg: "TLS peer closed during write" }
+            }
+            tls.io.Flow.Failed { error } => {
+                restore_stream(mut conn, move st)
+                fail NetError { msg: "TLS write failed: ${std.text.show(error)}" }
+            }
+        }
+    }
+
+    // Drain any remaining sealed ciphertext.
+    while st.wants_write() {
+        match st.flush() {
+            tls.io.Flush.Done => break
+            tls.io.Flush.Pending => {
+                let cur = now_ms()
+                if cur >= deadline {
+                    restore_stream(mut conn, move st)
+                    fail NetError { msg: "TLS flush timed out" }
+                }
+                if (try std.sys.Poll.modify_fd(
+                    mut conn.poller,
+                    st.borrow_fd(),
+                    std.sys.Token { raw: TLS_POLL_TOKEN },
+                    std.sys.Interest.of(.Readable).with(.Writable),
+                )) is .Err(_) { () }
+                events.clear()
+                if (try std.sys.Poll.wait(mut conn.poller, mut events, .Some((deadline - cur) * 1_000_000u64))) is .Err(_) { () }
+            }
+            tls.io.Flush.Failed { error } => {
+                restore_stream(mut conn, move st)
+                fail NetError { msg: "TLS flush failed: ${std.text.show(error)}" }
+            }
+        }
+    }
+    if (try std.sys.Poll.modify_fd(
+        mut conn.poller,
+        st.borrow_fd(),
+        std.sys.Token { raw: TLS_POLL_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) { () }
+    restore_stream(mut conn, move st)
+}
+
+/// Pumps at least one TLS application-data record into `conn.rx`.
+/// Returns `Ok(true)` if new bytes arrived, `Ok(false)` on timeout, or fails on EOF/error.
+priv fn TlsConn.pump_read(
+    mut conn: TlsConn,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let slot = std.mem.replace(mut conn.stream, .None)
+    let .Some(st) = move slot else { fail NetError { msg: "TLS connection closed" } }
+    let deadline = now_ms() + timeout_ms
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    loop {
+        let (st2, flow) = st.read(mut conn.rx)
+        st = move st2
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                if n > 0u64 {
+                    restore_stream(mut conn, move st)
+                    return true
+                }
+            }
+            tls.io.Flow.Blocked => {
+                let cur = now_ms()
+                if cur >= deadline {
+                    restore_stream(mut conn, move st)
+                    return false
+                }
+                let interest = if st.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                if (try std.sys.Poll.modify_fd(
+                    mut conn.poller,
+                    st.borrow_fd(),
+                    std.sys.Token { raw: TLS_POLL_TOKEN },
+                    interest,
+                )) is .Err(_) { () }
+                events.clear()
+                if (try std.sys.Poll.wait(mut conn.poller, mut events, .Some((deadline - cur) * 1_000_000u64))) is .Err(_) { () }
+            }
+            tls.io.Flow.Ended => {
+                restore_stream(mut conn, move st)
+                fail NetError { msg: "TLS EOF" }
+            }
+            tls.io.Flow.Failed { error } => {
+                restore_stream(mut conn, move st)
+                fail NetError { msg: "TLS read failed: ${std.text.show(error)}" }
+            }
+        }
+    }
+}
+
+/// Reads a single `\n`-terminated line (stripping trailing `\r\n` or `\n`).
+/// Returns `.None` if `timeout_ms` elapses before a line arrives (useful for IMAP IDLE).
+pub fn TlsConn.try_read_line(
+    mut conn: TlsConn,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let deadline = now_ms() + timeout_ms
+    loop {
+        let v = conn.rx.view_of()
+        let i = conn.rx_pos
+        while i < v.len() {
+            if v[i] == '\n' {
+                let end = if i > conn.rx_pos && v[i - 1u64] == '\r' { i - 1u64 } else { i }
+                let line = (try std.text.from_utf8_slice(v[conn.rx_pos..end])).ok() ?? ""
+                conn.rx_pos = i + 1u64
+                conn.compact_rx()
+                return .Some(line)
+            }
+            i += 1u64
+        }
+        let cur = now_ms()
+        if cur >= deadline {
+            return .None
+        }
+        if !conn.pump_read(deadline - cur)? {
+            return .None
+        }
+    }
+}
+
+/// Reads a single `\n`-terminated line, failing if `timeout_ms` expires.
+pub fn TlsConn.read_line(
+    mut conn: TlsConn,
+    timeout_ms: u64 = 15_000u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    match conn.try_read_line(timeout_ms)? {
+        .Some(line) => line,
+        .None => fail NetError { msg: "TLS read_line timed out" },
+    }
+}
+
+/// Reads exactly `count` bytes from the TLS stream within `timeout_ms`.
+pub fn TlsConn.read_exact(
+    mut conn: TlsConn,
+    count: u64,
+    timeout_ms: u64 = 30_000u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let deadline = now_ms() + timeout_ms
+    while (conn.rx.len() - conn.rx_pos) < count {
+        let cur = now_ms()
+        if cur >= deadline {
+            fail NetError { msg: "TLS read_exact(${count}) timed out" }
+        }
+        if !conn.pump_read(deadline - cur)? {
+            fail NetError { msg: "TLS read_exact(${count}) timed out" }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(count)
+    out.push_bytes(conn.rx.view_of()[conn.rx_pos..(conn.rx_pos + count)])
+    conn.rx_pos += count
+    conn.compact_rx()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads all remaining bytes until TLS EOF (used for simple HTTP/1.1 `Connection: close` responses).
+pub fn TlsConn.read_to_eof(
+    mut conn: TlsConn,
+    timeout_ms: u64 = 15_000u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = now_ms() + timeout_ms
+    loop {
+        let cur = now_ms()
+        if cur >= deadline { break }
+        match (try conn.pump_read(deadline - cur)) {
+            .Ok(true) => continue
+            .Ok(false) => break
+            .Err(_) => break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(conn.rx.len() - conn.rx_pos)
+    out.push_bytes(conn.rx.view_of()[conn.rx_pos..conn.rx.len()])
+    conn.rx.clear()
+    conn.rx_pos = 0u64
+    std.bytes.Bytes.into_vec(move out)
+}
