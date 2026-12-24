@@ -46,4 +46,7 @@ test "mime: RFC 5322 headers, RFC 2047, quoted-printable, Autocrypt, UTC date, a
     assert extract_email(get_header(parsed.headers.view_of(), "From") ?? "") == "lark@example.org"
     assert get_header(parsed.headers.view_of(), "X-Custom") == .Some("ok")
     assert parsed.text_body.trim() == "Hello from pure-Blood mime!"
+    assert strip_message_footer("/remote\r\n\r\n-- \r\nSent with my Delta Chat Messenger: https://delta.chat\r\n") == "/remote"
+    assert strip_message_footer("Hello\nworld\n--\nFooter line") == "Hello\nworld"
+    assert strip_message_footer("No footer here") == "No footer here"
 }

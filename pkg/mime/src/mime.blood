@@ -440,6 +440,40 @@ priv fn walk_mime_entity(
     headers
 }
 
+/// Strips a standard RFC 3676 §4.3 email signature footer (a line equal to `"--"`, `"-- "`,
+/// or `"--  "`, such as Delta Chat's `"-- \nSent with my Delta Chat Messenger..."`) and
+/// trims trailing blank lines before it.
+pub fn strip_message_footer(text: str) -> str {
+    let lines = text.lines()
+    let cut_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let raw = lines[i]
+        let line = if raw.ends_with("\r") {
+            let v: view str = raw[0u64..(raw.len() - 1u64)]
+            v.to_owned()
+        } else {
+            raw.clone()
+        }
+        if line == "--" || line == "-- " || line == "--  " {
+            cut_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(end_idx) = cut_idx else { return text.clone() }
+    let kept: Vec<str> = Vec.with_capacity(end_idx)
+    for i in 0u64..end_idx {
+        let raw = lines[i]
+        let line = if raw.ends_with("\r") {
+            let v: view str = raw[0u64..(raw.len() - 1u64)]
+            v.to_owned()
+        } else {
+            raw.clone()
+        }
+        kept.push(line)
+    }
+    std.text.join(kept, "\n").trim()
+}
+
 /// Parses a complete RFC 5322 / MIME message into headers, text body, optional PGP armor, and attachments.
 pub fn parse(raw: [u8]) -> Message {
     let text_out: str = ""

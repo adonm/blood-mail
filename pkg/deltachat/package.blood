@@ -3,7 +3,7 @@
 /// SMTPS, Chatmail `/new` onboarding, and `bsqlite` WAL persistence + legacy `dc.db` migration.
 Package {
     name: "deltachat"
-    version: "0.2.2"
+    version: "0.2.3"
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
     test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]
     deps: [

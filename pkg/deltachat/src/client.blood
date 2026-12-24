@@ -718,7 +718,7 @@ pub fn Client.process_raw_email(
         }
     }
     let is_voice = voice_path.is_some()
-    let text = inner.text_body.trim()
+    let text = mime.strip_message_footer(inner.text_body).trim()
     if !is_voice && text.is_empty() {
         let ict = mime.get_header(inner.headers.view_of(), "Content-Type") ?? "(none)"
         client.pending_events.push(ClientEvent.Diagnostic {
