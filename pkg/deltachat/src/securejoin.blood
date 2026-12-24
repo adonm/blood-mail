@@ -104,11 +104,12 @@ pub fn evaluate_securejoin_inviter(
         let .Some(fpr) = inbound.fpr_hdr else {
             return .Ignore { reason: "vc-request-with-auth missing Secure-Join-Fingerprint" }
         }
-        if std.text.upper(fpr.trim()) != std.text.upper(inbound.our_fpr_hex.trim()) {
-            return .Ignore { reason: "vc-request-with-auth fingerprint mismatch" }
-        }
         let .Some(peer_pub) = inbound.peer_pub_opt else {
             return .Ignore { reason: "vc-request-with-auth missing peer Autocrypt key" }
+        }
+        let peer_fpr = openpgp.pgp_fingerprint_hex(peer_pub.primary_fpr)
+        if std.text.upper(fpr.trim()) != peer_fpr {
+            return .Ignore { reason: "vc-request-with-auth fingerprint mismatch" }
         }
         return .ConfirmVerified {
             contact_addr: std.text.lower(inbound.from_addr.trim()),

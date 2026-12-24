@@ -154,13 +154,16 @@ pub fn parse_autocrypt(value: str) -> Option<AutocryptHeader> {
     .Some(AutocryptHeader { addr, prefer_encrypt: prefer, keydata })
 }
 
-/// Formats an RFC-compliant folded `Autocrypt` header value for `addr` and binary OpenPGP public key.
-pub fn format_autocrypt(addr: str, pub_key_bytes: [u8]) -> str {
+priv fn format_autocrypt_body(addr: str, prefer_mutual: bool, pub_key_bytes: [u8]) -> str {
     let b64 = std.enc.base64_str(pub_key_bytes, .Standard)
     let out = std.bytes.Bytes.with_capacity(b64.len() + 128u64)
     out.push_str("addr=")
-    out.push_str(addr)
-    out.push_str("; prefer-encrypt=mutual; type=1; keydata=\r\n")
+    out.push_str(std.text.lower(addr.trim()))
+    if prefer_mutual {
+        out.push_str("; prefer-encrypt=mutual; keydata=\r\n")
+    } else {
+        out.push_str("; keydata=\r\n")
+    }
     let pos: u64 = 0u64
     while pos < b64.len() {
         let end = if pos + 72u64 < b64.len() { pos + 72u64 } else { b64.len() }
@@ -173,6 +176,16 @@ pub fn format_autocrypt(addr: str, pub_key_bytes: [u8]) -> str {
         pos = end
     }
     (try out.to_str()).ok() ?? ""
+}
+
+/// Formats an Autocrypt 1.1.0 folded `Autocrypt` header value (`addr=...; prefer-encrypt=mutual; keydata=...`).
+pub fn format_autocrypt(addr: str, pub_key_bytes: [u8]) -> str {
+    format_autocrypt_body(addr, true, pub_key_bytes)
+}
+
+/// Formats an Autocrypt 1.1.0 folded `Autocrypt-Gossip` header value (`addr=...; keydata=...`, no `prefer-encrypt`).
+pub fn format_autocrypt_gossip(addr: str, pub_key_bytes: [u8]) -> str {
+    format_autocrypt_body(addr, false, pub_key_bytes)
 }
 
 priv fn hex_nibble(b: u8) -> Option<u8> {

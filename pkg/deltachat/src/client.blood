@@ -24,6 +24,9 @@ pub enum ClientEvent {
         contact_addr: str,
         contact_name: str,
     },
+    Diagnostic {
+        message: str,
+    },
 }
 
 /// Pure-Blood Delta Chat / Chatmail client (zero FFI, zero subprocesses).
@@ -488,28 +491,47 @@ pub fn Client.process_raw_email(
     let encrypted_and_verified = false
     let inner_opt: Option<mime.Message> = .None
     if outer.pgp_encrypted_armor is .Some(armor) {
-        if (try openpgp.pgp_armor_decode(armor)) is .Ok(pgp_bin) {
-            if (try openpgp.pgp_decrypt_and_verify(client.secret_key, pgp_bin.view_of(), verify_key_opt)) is .Ok(dec) {
-                let inner = mime.parse(dec.plaintext.view_of())
-                // Also inspect inner Autocrypt header (Chatmail/Delta Chat often carries Autocrypt inside).
-                if ac_pub_opt.is_none() {
-                    if mime.get_header(inner.headers.view_of(), "Autocrypt") is .Some(iac_val) {
-                        if mime.parse_autocrypt(iac_val) is .Some(iac) && iac.addr == from_addr {
-                            if (try openpgp.pgp_parse_public_key(iac.keydata.view_of())) is .Ok(pk) {
-                                ac_pub_opt = .Some(pk)
+        match (try openpgp.pgp_armor_decode(armor)) {
+            .Ok(pgp_bin) => {
+                match (try openpgp.pgp_decrypt_and_verify(client.secret_key, pgp_bin.view_of(), verify_key_opt)) {
+                    .Ok(dec) => {
+                        let inner = mime.parse(dec.plaintext.view_of())
+                        // Also inspect inner Autocrypt header (Chatmail/Delta Chat often carries Autocrypt inside).
+                        if ac_pub_opt.is_none() {
+                            if mime.get_header(inner.headers.view_of(), "Autocrypt") is .Some(iac_val) {
+                                if mime.parse_autocrypt(iac_val) is .Some(iac) && iac.addr == from_addr {
+                                    if (try openpgp.pgp_parse_public_key(iac.keydata.view_of())) is .Ok(pk) {
+                                        ac_pub_opt = .Some(pk)
+                                    }
+                                }
                             }
                         }
+                        // Re-verify if we just learned the sender's key from the inner Autocrypt header.
+                        let sig_ok = dec.verified
+                        if !sig_ok && ac_pub_opt.is_some() {
+                            if (try openpgp.pgp_decrypt_and_verify(client.secret_key, pgp_bin.view_of(), ac_pub_opt)) is .Ok(dec2) {
+                                sig_ok = dec2.verified
+                            }
+                        }
+                        encrypted_and_verified = dec.encrypted && sig_ok
+                        if !sig_ok {
+                            client.pending_events.push(ClientEvent.Diagnostic {
+                                message: "OpenPGP signature unverified from ${from_addr} (signed=${dec.signed}, has_key=${verify_key_opt.is_some() || ac_pub_opt.is_some()})",
+                            })
+                        }
+                        inner_opt = .Some(inner)
+                    }
+                    .Err(e) => {
+                        client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "OpenPGP decrypt failed from ${from_addr}: ${e.msg}",
+                        })
                     }
                 }
-                // Re-verify if we just learned the sender's key from the inner Autocrypt header.
-                let sig_ok = dec.verified
-                if !sig_ok && ac_pub_opt.is_some() {
-                    if (try openpgp.pgp_decrypt_and_verify(client.secret_key, pgp_bin.view_of(), ac_pub_opt)) is .Ok(dec2) {
-                        sig_ok = dec2.verified
-                    }
-                }
-                encrypted_and_verified = dec.encrypted && sig_ok
-                inner_opt = .Some(inner)
+            }
+            .Err(e) => {
+                client.pending_events.push(ClientEvent.Diagnostic {
+                    message: "OpenPGP armor decode failed from ${from_addr}: ${e.msg}",
+                })
             }
         }
     }
@@ -592,9 +614,23 @@ pub fn Client.process_raw_email(
                     ("In-Reply-To", reply_to_mid),
                 ]
                 if eff_peer_pub is .Some(pk) {
-                    if (try client.send_encrypted_raw(to_addr, pk, "Secure-Join: vc-auth-required", hdrs.view_of())) is .Err(_) { () }
+                    match (try client.send_encrypted_raw(to_addr, pk, "Secure-Join: vc-auth-required", hdrs.view_of())) {
+                        .Ok(_) => client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "SecureJoin sent encrypted vc-auth-required to ${to_addr}",
+                        })
+                        .Err(e) => client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "SecureJoin vc-auth-required send failed to ${to_addr}: ${e.msg}",
+                        })
+                    }
                 } else {
-                    if (try client.send_cleartext_raw(to_addr, "Secure-Join: vc-auth-required", "Secure-Join: vc-auth-required", hdrs.view_of())) is .Err(_) { () }
+                    match (try client.send_cleartext_raw(to_addr, "Secure-Join: vc-auth-required", "Secure-Join: vc-auth-required", hdrs.view_of())) {
+                        .Ok(_) => client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "SecureJoin sent cleartext vc-auth-required to ${to_addr}",
+                        })
+                        .Err(e) => client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "SecureJoin cleartext vc-auth-required send failed to ${to_addr}: ${e.msg}",
+                        })
+                    }
                 }
             }
             .ConfirmVerified { contact_addr, contact_name, peer_pub, reply_to_mid } => {
@@ -613,7 +649,14 @@ pub fn Client.process_raw_email(
                         ("Secure-Join", "vc-contact-confirm"),
                         ("In-Reply-To", reply_to_mid),
                     ]
-                    if (try client.send_encrypted_raw(contact_addr, peer_pub, "Secure-Join: vc-contact-confirm", hdrs.view_of())) is .Err(_) { () }
+                    match (try client.send_encrypted_raw(contact_addr, peer_pub, "Secure-Join: vc-contact-confirm", hdrs.view_of())) {
+                        .Ok(_) => client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "SecureJoin confirmed & sent vc-contact-confirm to ${contact_addr}",
+                        })
+                        .Err(e) => client.pending_events.push(ClientEvent.Diagnostic {
+                            message: "SecureJoin vc-contact-confirm send failed to ${contact_addr}: ${e.msg}",
+                        })
+                    }
                     client.pending_events.push(ClientEvent.ContactVerified {
                         contact_id: saved.id,
                         contact_addr: saved.addr.clone(),
@@ -621,7 +664,11 @@ pub fn Client.process_raw_email(
                     })
                 }
             }
-            .Ignore { .. } => ()
+            .Ignore { reason } => {
+                client.pending_events.push(ClientEvent.Diagnostic {
+                    message: "SecureJoin ignored from ${from_addr}: ${reason}",
+                })
+            }
         }
         return
     }

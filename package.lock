@@ -13,10 +13,10 @@ Lock {
     LockedDep {
       name: "openpgp"
       url: "https://github.com/adonm/blood-openpgp.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "f204f5092b66b9bdae68e3d9c5de40588cfcea1a"
-      hash: "blake3:615f7e61abe02959eae9d41a9a6637f009a892b981fa6df7dda0e4cebbbb1612"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "15236a2e2c1b10160776d40a07c0acf8d1de8f14"
+      hash: "blake3:9ece32418ccfa16ed6c770295401d19a90b5698823d1991adc8694445686a58b"
       caps: [.Random]
     }
     LockedDep {

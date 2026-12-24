@@ -26,6 +26,7 @@ pub fn build_encrypted_mime(
     inner.push_str("Subject: ${env.subject}\r\n")
     inner.push_str("Chat-Version: 1.0\r\n")
     inner.push_str("Autocrypt: ${mime.format_autocrypt(env.from_addr, signer.raw_public_bytes.view_of())}\r\n")
+    inner.push_str("Autocrypt-Gossip: ${mime.format_autocrypt_gossip(env.to_addr, recipient.raw_bytes.view_of())}\r\n")
     for i in 0u64..extra_inner_headers.len() {
         let (k, v) = extra_inner_headers[i]
         inner.push_str("${k}: ${v}\r\n")

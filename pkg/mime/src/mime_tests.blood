@@ -11,10 +11,18 @@ test "mime: RFC 5322 headers, RFC 2047, quoted-printable, Autocrypt, UTC date, a
 
     let key_bytes: Vec<u8> = [0x99u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]
     let ac_hdr = format_autocrypt("alice@example.org", key_bytes.view_of())
+    assert !ac_hdr.contains("type=")
     let .Some(ac) = parse_autocrypt(ac_hdr) else { assert false; return }
     assert ac.addr == "alice@example.org"
     assert ac.prefer_encrypt == "mutual"
     assert ac.keydata == key_bytes
+
+    let gossip_hdr = format_autocrypt_gossip("bob@example.org", key_bytes.view_of())
+    assert !gossip_hdr.contains("prefer-encrypt")
+    assert !gossip_hdr.contains("type=")
+    let .Some(ag) = parse_autocrypt(gossip_hdr) else { assert false; return }
+    assert ag.addr == "bob@example.org"
+    assert ag.keydata == key_bytes
 
     let date_hdr = format_rfc2822_date(1798043685i64)
     assert date_hdr.ends_with("+0000")

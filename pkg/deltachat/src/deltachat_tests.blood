@@ -45,6 +45,11 @@ test "pgpmime: Autocrypt header, PGP/MIME encrypted build + parse + decrypt roun
 
         let inner = mime.parse(dec.plaintext.view_of())
         assert mime.get_header(inner.headers.view_of(), "Secure-Join") == .Some("vc-contact-confirm")
+        let .Some(gossip_val) = mime.get_header(inner.headers.view_of(), "Autocrypt-Gossip") else { assert false; return }
+        let .Some(gossip) = mime.parse_autocrypt(gossip_val) else { assert false; return }
+        assert gossip.addr == "bob@nine.testrun.org"
+        let gossip_pub = openpgp.pgp_parse_public_key(gossip.keydata.view_of())?
+        assert gossip_pub.primary_fpr == bob.primary_fpr
         assert inner.text_body.trim() == "Hello from pure-Blood Delta Chat!"
     }
 }
@@ -54,6 +59,7 @@ test "securejoin: QR URL format and 4-step verified contact inviter handshake" {
         let bot = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
         let peer = openpgp.pgp_generate_keypair("sam@nine.testrun.org", 1798043685u32)?
         let bot_fpr = openpgp.pgp_fingerprint_hex(bot.primary_fpr)
+        let peer_fpr = openpgp.pgp_fingerprint_hex(peer.primary_fpr)
 
         let qr = build_securejoin_qr(SecureJoinQrParams {
             fpr_hex: bot_fpr.clone(),
@@ -82,6 +88,7 @@ test "securejoin: QR URL format and 4-step verified contact inviter handshake" {
         )
         assert a1 is .SendAuthRequired { to_addr: "sam@nine.testrun.org", .. }
 
+        // Bob sends his OWN fingerprint in Secure-Join-Fingerprint
         let a2 = evaluate_securejoin_inviter(
             SecureJoinInbound {
                 step_raw: "vc-request-with-auth",
@@ -91,7 +98,7 @@ test "securejoin: QR URL format and 4-step verified contact inviter handshake" {
                 msg_id: "<m2@nine.testrun.org>",
                 invitenumber_hdr: .None,
                 auth_hdr: .Some("authXYZ"),
-                fpr_hdr: .Some(bot_fpr.clone()),
+                fpr_hdr: .Some(peer_fpr.clone()),
                 encrypted_and_verified: true,
                 peer_pub_opt: .Some(peer.public_key()),
             },
@@ -100,16 +107,35 @@ test "securejoin: QR URL format and 4-step verified contact inviter handshake" {
         )
         assert a2 is .ConfirmVerified { contact_addr: "sam@nine.testrun.org", .. }
 
-        let a3 = evaluate_securejoin_inviter(
+        // Mismatched fingerprint (e.g. inviter's own fpr instead of joiner's) must be rejected
+        let a2_bad_fpr = evaluate_securejoin_inviter(
             SecureJoinInbound {
                 step_raw: "vc-request-with-auth",
                 our_fpr_hex: bot_fpr.clone(),
                 from_addr: "sam@nine.testrun.org",
                 from_name: "Sam",
+                msg_id: "<m2b@nine.testrun.org>",
+                invitenumber_hdr: .None,
+                auth_hdr: .Some("authXYZ"),
+                fpr_hdr: .Some(bot_fpr.clone()),
+                encrypted_and_verified: true,
+                peer_pub_opt: .Some(peer.public_key()),
+            },
+            { i => i == "invABC" },
+            { a => a == "authXYZ" },
+        )
+        assert a2_bad_fpr is .Ignore { .. }
+
+        let a3 = evaluate_securejoin_inviter(
+            SecureJoinInbound {
+                step_raw: "vc-request-with-auth",
+                our_fpr_hex: bot_fpr,
+                from_addr: "sam@nine.testrun.org",
+                from_name: "Sam",
                 msg_id: "<m3@nine.testrun.org>",
                 invitenumber_hdr: .None,
                 auth_hdr: .Some("authXYZ"),
-                fpr_hdr: .Some(bot_fpr),
+                fpr_hdr: .Some(peer_fpr),
                 encrypted_and_verified: false,
                 peer_pub_opt: .Some(peer.public_key()),
             },
