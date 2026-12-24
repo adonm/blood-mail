@@ -1,7 +1,7 @@
 /// `smtp`: pure-Blood implicit-TLS SMTP client (`EHLO`, `AUTH PLAIN`, RFC 5321 dot-stuffing).
 Package {
     name: "smtp"
-    version: "0.1.0"
+    version: "0.2.1"
     caps: [.Clock, .Fs, .Net, .Random]
     deps: [
         Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }

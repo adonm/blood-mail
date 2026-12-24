@@ -96,7 +96,7 @@ pub fn send_mail(
     if greet_code != 220u16 {
         fail mail_tls.NetError { msg: "unexpected SMTP greeting ${greet_code}: ${greet_line}" }
     }
-    smtp_send_cmd(mut conn, "EHLO localhost", 250u16, timeout_ms)?
+    smtp_send_cmd(mut conn, "EHLO [127.0.0.1]", 250u16, timeout_ms)?
 
     // SASL AUTH PLAIN: base64("\0user\0password")
     let auth_buf = std.bytes.Bytes.with_capacity(delivery.user.len() + delivery.password.len() + 2u64)
