@@ -111,7 +111,8 @@ test "client: encrypted inbound text, voice attachment, unverified rejection, an
             "Sneaky message",
         )?
         client.process_raw_email(m2.view_of())
-        assert client.pending_events.is_empty()
+        assert client.pending_events.len() == 1u64
+        assert client.pending_events[0] is ClientEvent.Diagnostic { .. }
 
         // 4. Pairing QR matches bot fingerprint & tokens
         let qr = client.pairing_qr()?

@@ -674,10 +674,26 @@ pub fn Client.process_raw_email(
     }
 
     // Normal chat message: require verified E2EE + verified human contact.
-    if !encrypted_and_verified { return }
+    if !encrypted_and_verified {
+        let oct = mime.get_header(outer.headers.view_of(), "Content-Type") ?? "(none)"
+        client.pending_events.push(ClientEvent.Diagnostic {
+            message: "Dropped unverified/unencrypted message from ${from_addr} (outer_ct=${oct}, has_armor=${outer.pgp_encrypted_armor.is_some()})",
+        })
+        return
+    }
     let .Some(inner) = inner_opt else { return }
-    let .Some(contact) = stored_contact else { return }
-    if !contact.verified || contact.blocked || contact.is_bot { return }
+    let .Some(contact) = stored_contact else {
+        client.pending_events.push(ClientEvent.Diagnostic {
+            message: "Dropped message from unknown contact ${from_addr}",
+        })
+        return
+    }
+    if !contact.verified || contact.blocked || contact.is_bot {
+        client.pending_events.push(ClientEvent.Diagnostic {
+            message: "Dropped message from ${from_addr} (verified=${contact.verified}, blocked=${contact.blocked}, is_bot=${contact.is_bot})",
+        })
+        return
+    }
     if from_addr == std.text.lower(client.account.addr) { return }
 
     // Update contact display name / key if refreshed cleanly.
@@ -703,7 +719,13 @@ pub fn Client.process_raw_email(
     }
     let is_voice = voice_path.is_some()
     let text = inner.text_body.trim()
-    if !is_voice && text.is_empty() { return }
+    if !is_voice && text.is_empty() {
+        let ict = mime.get_header(inner.headers.view_of(), "Content-Type") ?? "(none)"
+        client.pending_events.push(ClientEvent.Diagnostic {
+            message: "Ignored empty-body message from ${from_addr} (inner_ct=${ict}, atts=${inner.attachments.len()})",
+        })
+        return
+    }
 
     client.pending_events.push(ClientEvent.IncomingMessage {
         contact_id: contact.id,
