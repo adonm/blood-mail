@@ -11,7 +11,7 @@ Package {
         Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "imap", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "smtp", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "openpgp", source: .Git { url: "https://github.com/adonm/blood-openpgp.git", tag: "v0.2.0" }, caps: [.Random] }
+        Dep { name: "openpgp", source: .Git { url: "https://github.com/adonm/blood-openpgp.git", tag: "v0.2.1" }, caps: [.Random] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }
