@@ -333,6 +333,16 @@ priv fn Client.send_encrypted_raw(
         .Ok(m) => m,
         .Err(e) => fail ClientError { msg: "build encrypted PGP/MIME failed: ${e.msg}" },
     }
+    client.deliver_smtp(to_addr, raw_mail.view_of(), "SMTP send failed")?
+}
+
+priv fn Client.deliver_smtp(
+    client: Client,
+    to_addr: str,
+    raw_mail: [u8],
+    err_prefix: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+  fails { ClientError } {
     if (try smtp.send_mail(
         smtp.Delivery {
             host: client.account.smtp_host.clone(),
@@ -342,9 +352,9 @@ priv fn Client.send_encrypted_raw(
             mail_from: client.account.addr.clone(),
             rcpt_to: to_addr.clone(),
         },
-        raw_mail.view_of(),
+        raw_mail,
     )) is .Err(e) {
-        fail ClientError { msg: "SMTP send failed: ${e.msg}" }
+        fail ClientError { msg: "${err_prefix}: ${e.msg}" }
     }
 }
 
@@ -373,19 +383,7 @@ priv fn Client.send_cleartext_raw(
         extra_headers,
         text,
     )
-    if (try smtp.send_mail(
-        smtp.Delivery {
-            host: client.account.smtp_host.clone(),
-            port: client.account.smtp_port,
-            user: client.account.smtp_user.clone(),
-            password: client.account.smtp_pass.clone(),
-            mail_from: client.account.addr.clone(),
-            rcpt_to: to_addr.clone(),
-        },
-        raw_mail.view_of(),
-    )) is .Err(e) {
-        fail ClientError { msg: "SMTP send cleartext failed: ${e.msg}" }
-    }
+    client.deliver_smtp(to_addr, raw_mail.view_of(), "SMTP send cleartext failed")?
 }
 
 priv fn Client.ensure_imap(mut client: Client)
@@ -414,13 +412,6 @@ priv fn Client.ensure_imap(mut client: Client)
         if (try client.store.update_imap_watermark(0u64, mb.uidvalidity)) is .Err(_) { () }
     }
     let prev = std.mem.replace(mut client.imap, .Some(move im))
-    if move prev is .Some(old) {
-        imap.Client.close(move old)
-    }
-}
-
-priv fn Client.drop_imap(mut client: Client) needs { std.sys.Net, std.sys.Poll } {
-    let prev = std.mem.replace(mut client.imap, .None)
     if move prev is .Some(old) {
         imap.Client.close(move old)
     }

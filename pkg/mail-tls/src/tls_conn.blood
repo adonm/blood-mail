@@ -188,6 +188,23 @@ priv fn restore_stream(mut conn: TlsConn, move st: tls.io.Stream) needs { std.sy
     }
 }
 
+priv fn poll_wait_stream(
+    mut poller: std.sys.Poller,
+    st: tls.io.Stream,
+    interest: std.sys.Interest,
+    mut events: Vec<std.sys.PollEvent>,
+    remaining_ms: u64,
+) needs { std.sys.Poll } {
+    if (try std.sys.Poll.modify_fd(
+        mut poller,
+        st.borrow_fd(),
+        std.sys.Token { raw: TLS_POLL_TOKEN },
+        interest,
+    )) is .Err(_) { () }
+    events.clear()
+    if (try std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ms * 1_000_000u64))) is .Err(_) { () }
+}
+
 /// Writes all of `data` over TLS and flushes ciphertext to the socket within `timeout_ms`.
 pub fn TlsConn.write_all(
     mut conn: TlsConn,
@@ -211,14 +228,13 @@ pub fn TlsConn.write_all(
                     restore_stream(mut conn, move st)
                     fail NetError { msg: "TLS write timed out" }
                 }
-                if (try std.sys.Poll.modify_fd(
+                poll_wait_stream(
                     mut conn.poller,
-                    st.borrow_fd(),
-                    std.sys.Token { raw: TLS_POLL_TOKEN },
+                    st,
                     std.sys.Interest.of(.Readable).with(.Writable),
-                )) is .Err(_) { () }
-                events.clear()
-                if (try std.sys.Poll.wait(mut conn.poller, mut events, .Some((deadline - cur) * 1_000_000u64))) is .Err(_) { () }
+                    mut events,
+                    deadline - cur,
+                )
             }
             tls.io.Flow.Ended => {
                 restore_stream(mut conn, move st)
@@ -241,14 +257,13 @@ pub fn TlsConn.write_all(
                     restore_stream(mut conn, move st)
                     fail NetError { msg: "TLS flush timed out" }
                 }
-                if (try std.sys.Poll.modify_fd(
+                poll_wait_stream(
                     mut conn.poller,
-                    st.borrow_fd(),
-                    std.sys.Token { raw: TLS_POLL_TOKEN },
+                    st,
                     std.sys.Interest.of(.Readable).with(.Writable),
-                )) is .Err(_) { () }
-                events.clear()
-                if (try std.sys.Poll.wait(mut conn.poller, mut events, .Some((deadline - cur) * 1_000_000u64))) is .Err(_) { () }
+                    mut events,
+                    deadline - cur,
+                )
             }
             tls.io.Flush.Failed { error } => {
                 restore_stream(mut conn, move st)
@@ -297,14 +312,7 @@ priv fn TlsConn.pump_read(
                 } else {
                     std.sys.Interest.of(.Readable)
                 }
-                if (try std.sys.Poll.modify_fd(
-                    mut conn.poller,
-                    st.borrow_fd(),
-                    std.sys.Token { raw: TLS_POLL_TOKEN },
-                    interest,
-                )) is .Err(_) { () }
-                events.clear()
-                if (try std.sys.Poll.wait(mut conn.poller, mut events, .Some((deadline - cur) * 1_000_000u64))) is .Err(_) { () }
+                poll_wait_stream(mut conn.poller, st, interest, mut events, deadline - cur)
             }
             tls.io.Flow.Ended => {
                 restore_stream(mut conn, move st)

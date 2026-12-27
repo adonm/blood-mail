@@ -1,0 +1,46 @@
+# Bandage static analysis configuration for blood-mail.
+
+# Workspace packages consumed by external projects (e.g. lark).
+public_packages = ["mime", "mail_tls", "imap", "smtp", "deltachat"]
+
+[rules]
+unused-variant = "error"
+unused-field = "error"
+duplicate-function = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+new-access = "warn"
+untested-change = "warn"
+
+# Persistence and OpenPGP crypto belong exclusively to deltachat.
+[[boundary]]
+to = "bsqlite"
+only_from = ["deltachat"]
+
+[[boundary]]
+to = "openpgp"
+only_from = ["deltachat"]
+
+# Raw TLS streams are encapsulated behind mail_tls.
+[[boundary]]
+to = "tls"
+only_from = ["mail_tls"]
+
+# mime is a pure, zero-dependency RFC 5322 / MIME codec.
+[[boundary]]
+from = "mime"
+deny = ["mail_tls", "imap", "smtp", "deltachat", "tls", "openpgp", "bsqlite"]
+
+# mail_tls is a low-level transport layer independent of mail protocols.
+[[boundary]]
+from = "mail_tls"
+deny = ["imap", "smtp", "deltachat", "mime"]
+
+# imap and smtp are peer protocol clients and do not depend on each other or deltachat.
+[[boundary]]
+from = "imap"
+deny = ["smtp", "deltachat"]
+
+[[boundary]]
+from = "smtp"
+deny = ["imap", "deltachat"]
