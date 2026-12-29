@@ -5,7 +5,7 @@ Package {
     name: "deltachat"
     version: "0.2.3"
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
         Dep { name: "mime", caps: [] }
         Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }

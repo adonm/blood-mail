@@ -47,9 +47,9 @@ priv fn mk_test_client(dir: str, addr: str, move sk: openpgp.PgpSecretKey) -> Cl
 
 test "client: encrypted inbound text, voice attachment, unverified rejection, and mid deduplication" {
     provide { std.sys.Host } {
-        let dir = "/tmp/opencode/blood-dc-unit-test"
-        if (try std.sys.Fs.remove_tree(dir)) is .Err(_) { () }
-        defer { if (try std.sys.Fs.remove_tree(dir)) is .Err(_) { () } }
+        let tmp = std.r#test.TempDir.with_prefix("blood-dc-unit-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
 
         let bot_sk = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
         let sam_sk = openpgp.pgp_generate_keypair("sam@nine.testrun.org", 1798043685u32)?
