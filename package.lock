@@ -4,11 +4,11 @@ Lock {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:b384f907f1a2b6f68ec445ca25beae2ee83bf6c7c0faadf8254df654b010531c"
       path: "pkg/bsqlite"
-      caps: [.Clock, .Fs, .Stdio]
+      caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
       name: "openpgp"
@@ -23,9 +23,9 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
     }
@@ -33,9 +33,9 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:0c1048d39067478bd68c443b072b155c0ec3a120415415a8251bda7cf7b6f929"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]

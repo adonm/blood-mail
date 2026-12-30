@@ -51,6 +51,7 @@ pub fn TlsConn.connect(
 ) -> TlsConn
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
     fails { NetError } {
+    provide { tls.Unaudited } {
     let hosts = match (try std.sys.Dns.resolve(host)) {
         .Ok(h) if !h.is_empty() => h,
         .Ok(_) => fail NetError { msg: "DNS returned no addresses for ${host}" },
@@ -104,7 +105,13 @@ pub fn TlsConn.connect(
     let wall = std.time.Timestamp { ns: std.time.wall_ns() }
     let start_ms = now_ms()
     let cfg = tls.ClientConfig { server_name: sname, roots }
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, wall, start_ms, timeout_ms)
+    let hs = match (try tls.io.Handshake.client(move cfg, move fd, seed, wall, start_ms, timeout_ms)) {
+        .Ok(h) => h,
+        .Err(err) => {
+            close_poller_quiet(move poller)
+            fail NetError { msg: "TLS 1.3 handshake to ${host}:${port} failed: ${std.text.show(err)}" }
+        }
+    }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     let registered = false
@@ -159,16 +166,19 @@ pub fn TlsConn.connect(
         rx: std.bytes.Bytes.with_capacity(8192u64),
         rx_pos: 0u64,
     }
+    }
 }
 
 /// Closes the TLS stream and underlying socket/poller cleanly.
 pub fn TlsConn.close(move conn: TlsConn) needs { std.sys.Net, std.sys.Poll } {
-    let TlsConn { stream, poller, .. } = move conn
-    if move stream is .Some(st) {
-        if (try std.sys.Poll.deregister_fd(mut poller, st.borrow_fd())) is .Err(_) { () }
-        st.close()
+    provide { tls.Unaudited } {
+        let TlsConn { stream, poller, .. } = move conn
+        if move stream is .Some(st) {
+            if (try std.sys.Poll.deregister_fd(mut poller, st.borrow_fd())) is .Err(_) { () }
+            st.close()
+        }
+        close_poller_quiet(move poller)
     }
-    close_poller_quiet(move poller)
 }
 
 priv fn TlsConn.compact_rx(mut conn: TlsConn) {
@@ -181,7 +191,7 @@ priv fn TlsConn.compact_rx(mut conn: TlsConn) {
     }
 }
 
-priv fn restore_stream(mut conn: TlsConn, move st: tls.io.Stream) needs { std.sys.Net } {
+priv fn restore_stream(mut conn: TlsConn, move st: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
     let prev = std.mem.replace(mut conn.stream, .Some(move st))
     if move prev is .Some(old) {
         old.close()
@@ -211,6 +221,7 @@ pub fn TlsConn.write_all(
     data: [u8],
     timeout_ms: u64 = 15_000u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    provide { tls.Unaudited } {
     let slot = std.mem.replace(mut conn.stream, .None)
     let .Some(st) = move slot else { fail NetError { msg: "TLS connection closed" } }
     let deadline = now_ms() + timeout_ms
@@ -278,6 +289,7 @@ pub fn TlsConn.write_all(
         std.sys.Interest.of(.Readable),
     )) is .Err(_) { () }
     restore_stream(mut conn, move st)
+    }
 }
 
 /// Pumps at least one TLS application-data record into `conn.rx`.
@@ -286,6 +298,7 @@ priv fn TlsConn.pump_read(
     mut conn: TlsConn,
     timeout_ms: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    provide { tls.Unaudited } {
     let slot = std.mem.replace(mut conn.stream, .None)
     let .Some(st) = move slot else { fail NetError { msg: "TLS connection closed" } }
     let deadline = now_ms() + timeout_ms
@@ -323,6 +336,7 @@ priv fn TlsConn.pump_read(
                 fail NetError { msg: "TLS read failed: ${std.text.show(error)}" }
             }
         }
+    }
     }
 }
 
