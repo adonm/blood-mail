@@ -1,5 +1,7 @@
 # blood-mail
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-mail.svg)](https://bloodpkg.org/pkg/adonm/blood-mail/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (zero `unsafe`, zero FFI) modular email & Delta Chat workspace: RFC 5322/MIME/Autocrypt, TLS 1.3 mail transport, IMAP4rev1 + `IDLE`, SMTPS, and a complete Delta Chat / Chatmail client built on [`blood-openpgp`](https://github.com/adonm/blood-openpgp).
 
 ## Workspace Packages
