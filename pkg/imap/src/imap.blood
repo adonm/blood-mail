@@ -90,7 +90,7 @@ pub fn Client.connect_and_login(
     password: str,
     timeout_ms: u64 = 15_000u64,
 ) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { mail_tls.NetError } {
     let conn = mail_tls.TlsConn.connect(host, port, timeout_ms)?
     let greet = match (try conn.read_line(timeout_ms)) {
@@ -114,7 +114,7 @@ pub fn Client.connect_and_login(
 }
 
 /// Closes the IMAP session cleanly.
-pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll } {
+pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Client { conn, .. } = move client
     mail_tls.TlsConn.close(move conn)
 }
@@ -128,7 +128,7 @@ priv fn Client.command_lines(
     mut client: Client,
     cmd: str,
     timeout_ms: u64 = 15_000u64,
-) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mail_tls.NetError } {
     let tag = client.next_tag()
     let wire = std.bytes.of_str("${tag} ${cmd}\r\n")
     client.conn.write_all(wire.view_of(), timeout_ms)?
@@ -153,7 +153,7 @@ pub fn Client.select(
     mut client: Client,
     mailbox: str = "INBOX",
     timeout_ms: u64 = 15_000u64,
-) -> Mailbox needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+) -> Mailbox needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mail_tls.NetError } {
     let lines = client.command_lines("SELECT ${imap_quote(mailbox)}", timeout_ms)?
     let mb = Mailbox { exists: 0u64, uidvalidity: 0u64, uidnext: 0u64 }
     for line in lines {
@@ -167,7 +167,7 @@ pub fn Client.uid_search_after(
     mut client: Client,
     after_uid: u64,
     timeout_ms: u64 = 15_000u64,
-) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mail_tls.NetError } {
     let start_uid = after_uid + 1u64
     let lines = client.command_lines("UID SEARCH UID ${start_uid}:*", timeout_ms)?
     let out: Vec<u64> = []
@@ -193,7 +193,7 @@ pub fn Client.uid_fetch_body(
     mut client: Client,
     uid: u64,
     timeout_ms: u64 = 30_000u64,
-) -> Option<FetchedMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+) -> Option<FetchedMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mail_tls.NetError } {
     let tag = client.next_tag()
     let wire = std.bytes.of_str("${tag} UID FETCH ${uid} (UID BODY.PEEK[])\r\n")
     client.conn.write_all(wire.view_of(), timeout_ms)?
@@ -228,7 +228,7 @@ pub fn Client.uid_mark_processed(
     uid: u64,
     delete_and_expunge: bool = true,
     timeout_ms: u64 = 15_000u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mail_tls.NetError } {
     let flags = if delete_and_expunge { "(\\Seen \\Deleted)" } else { "(\\Seen)" }
     let _ = client.command_lines("UID STORE ${uid} +FLAGS.SILENT ${flags}", timeout_ms)?
     if delete_and_expunge {
@@ -238,7 +238,7 @@ pub fn Client.uid_mark_processed(
 
 /// Sends `NOOP` as a lightweight connection keepalive.
 pub fn Client.noop(mut client: Client, timeout_ms: u64 = 10_000u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { mail_tls.NetError } {
     let _ = client.command_lines("NOOP", timeout_ms)?
 }
@@ -248,7 +248,7 @@ pub fn Client.noop(mut client: Client, timeout_ms: u64 = 10_000u64)
 pub fn Client.idle_once(
     mut client: Client,
     wait_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mail_tls.NetError } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mail_tls.NetError } {
     let tag = client.next_tag()
     let wire = std.bytes.of_str("${tag} IDLE\r\n")
     client.conn.write_all(wire.view_of(), 10_000u64)?

@@ -5,5 +5,6 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random]
     deps: [
         Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

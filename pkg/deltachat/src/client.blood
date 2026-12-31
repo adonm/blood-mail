@@ -71,7 +71,7 @@ pub fn Client.open(
     display_name: str = "Lark",
     is_bot: bool = true,
 ) -> Client
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { ClientError } {
     if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(e) {
         fail ClientError { msg: "mkdir ${data_dir} failed: ${e.kind.message()}" }
@@ -191,7 +191,7 @@ pub fn Client.open(
 }
 
 /// Closes any open IMAP connection and the underlying `bsqlite` store cleanly.
-pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     let Client { store, imap: imap_opt, .. } = move client
     if move imap_opt is .Some(im) {
         imap.Client.close(move im)
@@ -260,7 +260,7 @@ pub fn Client.send_text(
     mut client: Client,
     contact_id: i64,
     text: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { ClientError } {
     let .Some(c) = client.get_contact(contact_id)? else {
         fail ClientError { msg: "unknown contact id ${contact_id}" }
@@ -273,7 +273,7 @@ pub fn Client.send_text_to_addr(
     mut client: Client,
     to_addr: str,
     text: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { ClientError } {
     let norm = std.text.lower(to_addr.trim())
     let recip_pub = if norm == std.text.lower(client.account.addr) {
@@ -294,7 +294,7 @@ priv fn Client.send_encrypted_to_contact(
     c: ContactRecord,
     text: str,
     extra_headers: [(str, str)],
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { ClientError } {
     let recip_pub = match (try openpgp.pgp_parse_public_key(c.pub_key.view_of())) {
         .Ok(pk) => pk,
@@ -309,7 +309,7 @@ priv fn Client.send_encrypted_raw(
     recip_pub: openpgp.PgpPublicKey,
     text: str,
     extra_headers: [(str, str)],
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { ClientError } {
     let unix_s = now_unix_s()
     let domain = email_domain(client.account.addr)
@@ -341,7 +341,7 @@ priv fn Client.deliver_smtp(
     to_addr: str,
     raw_mail: [u8],
     err_prefix: str,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { ClientError } {
     if (try smtp.send_mail(
         smtp.Delivery {
@@ -364,7 +364,7 @@ priv fn Client.send_cleartext_raw(
     subject: str,
     text: str,
     extra_headers: [(str, str)],
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { ClientError } {
     let unix_s = now_unix_s()
     let domain = email_domain(client.account.addr)
@@ -387,7 +387,7 @@ priv fn Client.send_cleartext_raw(
 }
 
 priv fn Client.ensure_imap(mut client: Client)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { ClientError } {
     if client.imap.is_some() { return }
     let im = match (try imap.Client.connect_and_login(
@@ -442,7 +442,7 @@ priv fn save_voice_blob(blobs_dir: str, att: mime.Attachment) -> Option<str> nee
 pub fn Client.process_raw_email(
     mut client: Client,
     raw_email: [u8],
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls } {
     let outer = mime.parse(raw_email)
     let mid = mime.get_header(outer.headers.view_of(), "Message-ID") ?? ""
     if !mid.is_empty() && !client.store.mark_mid_if_new(mid, now_unix_ms()) {
@@ -729,7 +729,7 @@ pub fn Client.process_raw_email(
 }
 
 priv fn Client.drain_imap_inbox(mut client: Client)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { ClientError } {
     let slot = std.mem.replace(mut client.imap, .None)
     let .Some(im) = move slot else { return }
@@ -775,7 +775,7 @@ pub fn Client.poll_next_event(
     mut client: Client,
     timeout_ms: u64 = 1_000u64,
 ) -> Option<ClientEvent>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { ClientError } {
     if !client.pending_events.is_empty() {
         let rest: Vec<ClientEvent> = []

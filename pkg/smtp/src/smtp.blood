@@ -2,7 +2,7 @@
 namespace smtp
 
 priv fn smtp_read_response(mut conn: mail_tls.TlsConn, timeout_ms: u64) -> (u16, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { mail_tls.NetError } {
     let code: u16 = 0u16
     let last_line: str = ""
@@ -27,7 +27,7 @@ priv fn smtp_read_response(mut conn: mail_tls.TlsConn, timeout_ms: u64) -> (u16,
 }
 
 priv fn smtp_send_cmd(mut conn: mail_tls.TlsConn, cmd: str, expected_code: u16, timeout_ms: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { mail_tls.NetError } {
     let wire = std.bytes.of_str("${cmd}\r\n")
     conn.write_all(wire.view_of(), timeout_ms)?
@@ -87,7 +87,7 @@ pub fn send_mail(
     delivery: Delivery,
     raw_rfc5322: [u8],
     timeout_ms: u64 = 20_000u64,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
   fails { mail_tls.NetError } {
     let conn = mail_tls.TlsConn.connect(delivery.host, delivery.port, timeout_ms)?
     defer mail_tls.TlsConn.close(move conn)

@@ -21,9 +21,9 @@ only_from = ["deltachat"]
 to = "openpgp"
 only_from = ["deltachat"]
 
-# Raw TLS streams are encapsulated behind mail_tls.
+# Raw TLS streams (tls.io) are encapsulated behind mail_tls; callers only propagate the tls.Tls capability.
 [[boundary]]
-to = "tls"
+to = "tls.io"
 only_from = ["mail_tls"]
 
 # mime is a pure, zero-dependency RFC 5322 / MIME codec.

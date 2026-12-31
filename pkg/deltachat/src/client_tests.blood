@@ -46,7 +46,7 @@ priv fn mk_test_client(dir: str, addr: str, move sk: openpgp.PgpSecretKey) -> Cl
 }
 
 test "client: encrypted inbound text, voice attachment, unverified rejection, and mid deduplication" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("blood-dc-unit-test")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.r#test.TempDir.path(tmp)

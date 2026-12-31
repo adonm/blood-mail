@@ -49,7 +49,7 @@ pub fn TlsConn.connect(
     port: u16,
     timeout_ms: u64 = 15_000u64,
 ) -> TlsConn
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { NetError } {
     let hosts = match (try std.sys.Dns.resolve(host)) {
         .Ok(h) if !h.is_empty() => h,
@@ -104,7 +104,13 @@ pub fn TlsConn.connect(
     let wall = std.time.Timestamp { ns: std.time.wall_ns() }
     let start_ms = now_ms()
     let cfg = tls.ClientConfig { server_name: sname, roots }
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, wall, start_ms, timeout_ms)
+    let hs = match (try tls.io.Handshake.client(move cfg, move fd, seed, wall, start_ms, timeout_ms)) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(move poller)
+            fail NetError { msg: "TLS 1.3 handshake init to ${host}:${port} failed: ${std.text.show(e)}" }
+        }
+    }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     let registered = false
@@ -162,7 +168,7 @@ pub fn TlsConn.connect(
 }
 
 /// Closes the TLS stream and underlying socket/poller cleanly.
-pub fn TlsConn.close(move conn: TlsConn) needs { std.sys.Net, std.sys.Poll } {
+pub fn TlsConn.close(move conn: TlsConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let TlsConn { stream, poller, .. } = move conn
     if move stream is .Some(st) {
         if (try std.sys.Poll.deregister_fd(mut poller, st.borrow_fd())) is .Err(_) { () }
@@ -181,7 +187,7 @@ priv fn TlsConn.compact_rx(mut conn: TlsConn) {
     }
 }
 
-priv fn restore_stream(mut conn: TlsConn, move st: tls.io.Stream) needs { std.sys.Net } {
+priv fn restore_stream(mut conn: TlsConn, move st: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
     let prev = std.mem.replace(mut conn.stream, .Some(move st))
     if move prev is .Some(old) {
         old.close()
@@ -210,7 +216,7 @@ pub fn TlsConn.write_all(
     mut conn: TlsConn,
     data: [u8],
     timeout_ms: u64 = 15_000u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NetError } {
     let slot = std.mem.replace(mut conn.stream, .None)
     let .Some(st) = move slot else { fail NetError { msg: "TLS connection closed" } }
     let deadline = now_ms() + timeout_ms
@@ -285,7 +291,7 @@ pub fn TlsConn.write_all(
 priv fn TlsConn.pump_read(
     mut conn: TlsConn,
     timeout_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NetError } {
     let slot = std.mem.replace(mut conn.stream, .None)
     let .Some(st) = move slot else { fail NetError { msg: "TLS connection closed" } }
     let deadline = now_ms() + timeout_ms
@@ -331,7 +337,7 @@ priv fn TlsConn.pump_read(
 pub fn TlsConn.try_read_line(
     mut conn: TlsConn,
     timeout_ms: u64,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NetError } {
     let deadline = now_ms() + timeout_ms
     loop {
         let v = conn.rx.view_of()
@@ -360,7 +366,7 @@ pub fn TlsConn.try_read_line(
 pub fn TlsConn.read_line(
     mut conn: TlsConn,
     timeout_ms: u64 = 15_000u64,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NetError } {
     match conn.try_read_line(timeout_ms)? {
         .Some(line) => line,
         .None => fail NetError { msg: "TLS read_line timed out" },
@@ -372,7 +378,7 @@ pub fn TlsConn.read_exact(
     mut conn: TlsConn,
     count: u64,
     timeout_ms: u64 = 30_000u64,
-) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NetError } {
     let deadline = now_ms() + timeout_ms
     while (conn.rx.len() - conn.rx_pos) < count {
         let cur = now_ms()
@@ -394,7 +400,7 @@ pub fn TlsConn.read_exact(
 pub fn TlsConn.read_to_eof(
     mut conn: TlsConn,
     timeout_ms: u64 = 15_000u64,
-) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let deadline = now_ms() + timeout_ms
     loop {
         let cur = now_ms()

@@ -9,9 +9,10 @@ Package {
     deps: [
         Dep { name: "mime", caps: [] }
         Dep { name: "mail_tls", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "imap", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "smtp", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "openpgp", source: .Git { url: "https://github.com/adonm/blood-openpgp.git", tag: "v0.2.1" }, caps: [.Random] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
