@@ -323,8 +323,9 @@ priv fn decode_transfer_encoding(body: [u8], cte_opt: Option<str>) -> Vec<u8> {
 }
 
 priv fn find_subslice(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
-    if needle.is_empty() || start + needle.len() > haystack.len() { return .None }
+    if needle.is_empty() || needle.len() > haystack.len() { return .None }
     let limit = haystack.len() - needle.len()
+    if start > limit { return .None }
     let i = start
     while i <= limit {
         let matched = for j in 0u64..needle.len() {

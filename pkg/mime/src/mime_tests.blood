@@ -50,3 +50,31 @@ test "mime: RFC 5322 headers, RFC 2047, quoted-printable, Autocrypt, UTC date, a
     assert strip_message_footer("Hello\nworld\n--\nFooter line") == "Hello\nworld"
     assert strip_message_footer("No footer here") == "No footer here"
 }
+
+test "mime: find_subslice handles boundary and u64::MAX start offsets without overflow" {
+    let hay = std.bytes.of_str("hello world")
+    let wor = std.bytes.of_str("wor")
+    let rld = std.bytes.of_str("rld")
+    let one: Vec<u8> = ['d']
+    let empty: Vec<u8> = []
+
+    assert find_subslice(hay.view_of(), wor.view_of(), 0u64) == .Some(6u64)
+    assert find_subslice(hay.view_of(), wor.view_of(), 6u64) == .Some(6u64)
+    assert find_subslice(hay.view_of(), wor.view_of(), 7u64) == .None
+
+    assert find_subslice(hay.view_of(), rld.view_of(), 0u64) == .Some(8u64)
+    assert find_subslice(hay.view_of(), rld.view_of(), 8u64) == .Some(8u64)
+    assert find_subslice(hay.view_of(), rld.view_of(), 9u64) == .None
+    assert find_subslice(hay.view_of(), one.view_of(), 10u64) == .Some(10u64)
+    assert find_subslice(hay.view_of(), one.view_of(), 11u64) == .None
+
+    assert find_subslice(hay.view_of(), empty.view_of(), 0u64) == .None
+    assert find_subslice(hay.view_of(), empty.view_of(), std.u64.MAX) == .None
+    assert find_subslice(empty.view_of(), wor.view_of(), 0u64) == .None
+    assert find_subslice(wor.view_of(), hay.view_of(), 0u64) == .None
+
+    assert find_subslice(hay.view_of(), wor.view_of(), std.u64.MAX) == .None
+    assert find_subslice(hay.view_of(), wor.view_of(), std.u64.MAX - wor.len() + 1u64) == .None
+    assert find_subslice(hay.view_of(), wor.view_of(), std.u64.MAX - wor.len()) == .None
+    assert find_subslice(hay.view_of(), one.view_of(), std.u64.MAX) == .None
+}
